@@ -1,6 +1,6 @@
 {
   "_comment": "Every input of build-sqlcipher3.yml, pinned by content hash. The workflow reads its versions from here and fails on any mismatch; nothing is fetched by name alone. RULINGS 248 (Brad 2026-11-11 21:24).",
-  "wheel_version": "0.5.7+kunuleco.1",
+  "wheel_version": "0.5.7+kunuleco.2",
   "python": "3.14",
   "binding": {
     "name": "sqlcipher3-wheels",
@@ -32,11 +32,11 @@
     }
   },
   "openssl": {
-    "version": "3.6.5",
-    "url": "https://github.com/openssl/openssl/releases/download/openssl-3.6.5/openssl-3.6.5.tar.gz",
-    "sha256": "a2157c2830efdec3788939b00c9b0638306d3f0bbb76dc4832ee503bb397df98",
+    "version": "3.5.10",
+    "url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+    "sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
     "signing_key_fingerprint": "B146647E45A7B33947AB226B2A2C87D161692D40",
-    "_note": "The fingerprint is the one openssl-library.org/source/ names for current releases, and keys.openpgp.org serves the same certificate (checked 2026-11-11). Its signing subkey C46ED3F2CBEFDA1FDAADA44264ED7B1DCCE71CB2 expires 2027-05-26. The tarball's signature is verified against this fingerprint before anything is built, with no fallback.",
+    "_note": "The fingerprint is the one openssl-library.org/source/ names for current releases, and keys.openpgp.org serves the same certificate (checked 2026-11-11). Its signing subkey C46ED3F2CBEFDA1FDAADA44264ED7B1DCCE71CB2 expires 2027-05-26. The tarball's signature is verified against this fingerprint before anything is built, with no fallback. 2026-12-01 (SUP-247, Brad 13:20 \"move to openssl 3.5\"): the 3.5 LTS line (supported to 2030-04-08) replaces 3.6, whose support ended 2026-11-01. 3.5.10's sha256 matches OpenSSL's published .sha256, and its .asc gave VALIDSIG under this primary fingerprint (subkey C46ED3F2...71CB2), checked locally 2026-12-01 13:2x before this lock was written. This is the one OpenSSL lock every later OpenSSL in the node shares (PLAN_POST_QUANTUM_BREAK add.9 \u00a71).",
     "configure_options": [
       "no-shared",
       "no-module",
