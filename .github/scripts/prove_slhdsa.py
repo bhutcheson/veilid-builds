@@ -15,8 +15,8 @@ What it asserts, in order:
 4. NIST's FIPS 205 vectors (a subset of the node's fixture): sigVer accepted exactly when NIST says, deterministic sigGen byte-exact,
    and every keyGen case's public key from its private key through OpenSSL's pairwise check (a flipped PK.root refused).
 4b. load_private_pem: the CLI-made PEM test keys give their printed public keys; the CLI-encrypted one decrypts (OpenSSL's own
-   PKCS#8 decryption) with its passphrase as a bytearray; with none, a wrong one, bytes or str it is refused; another set's PEM is
-   refused; and a refused load leaves the caller's buffer zeroed.
+   PKCS#8 decryption) with its passphrase as a bytearray; with none, a wrong one, bytes or str it is refused; with a passphrase a
+   plain PEM is refused (R1143); another set's PEM is refused; and a refused load leaves the caller's buffer zeroed.
 5. A generated key has FIPS 205's layout, signs (hedged: two signatures differ) and verifies, and the caller's key is unchanged.
 6. NEGATIVE: one byte flipped in each region of the signature (R, FORS, the hypertree's layers), a truncated and an over-long
    signature, a public key of the wrong length, another public key and the wrong context are all refused, and a context over
@@ -138,6 +138,14 @@ def main(sqlcipher_lock, slh_lock, vectors, openssl_cli=None):
         raise SystemExit("FAIL: a wrong passphrase decrypted")
     except m.Error:
         check(not any(out), "a wrong passphrase is refused, and the buffer is left zeroed")
+    plain = v["pem"]["keys"][enc["parameterSet"]]["pem"]
+    for what, pem in (("a plain PEM", plain), ("an encrypted block with a plain one after it", enc["pem"] + plain)):
+        out = bytearray(b"\xff" * (4 * n))
+        try:
+            m.load_private_pem(enc["parameterSet"], pem.encode(), out, bytearray(enc["passphrase"].encode()))
+            raise SystemExit(f"FAIL: {what} was taken with a passphrase (R1143)")
+        except m.Error:
+            check(not any(out), f"with a passphrase, {what} is refused and the buffer left zeroed (R1143)")
     for kind in (enc["passphrase"].encode(), enc["passphrase"]):
         try:
             m.load_private_pem(enc["parameterSet"], enc["pem"].encode(), bytearray(4 * n), kind)

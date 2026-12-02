@@ -16,8 +16,9 @@
  *                                          a PKCS#8 PEM private key of that set (the ceremony's `openssl genpkey` output),
  *                                          decoded by OpenSSL from memory; checked pairwise; written into sk_out as generate
  *                                          does. An ENCRYPTED PKCS#8 PEM is decrypted by OpenSSL's own decoder with the given
- *                                          passphrase, a bytearray the caller clears (bytes and str are refused); with no
- *                                          passphrase an encrypted PEM is refused, and OpenSSL never prompts (0.3.0)
+ *                                          passphrase, a bytearray the caller clears (bytes and str are refused); with a
+ *                                          passphrase, a PEM that is not one ENCRYPTED PRIVATE KEY block is refused (R1143);
+ *                                          with no passphrase an encrypted PEM is refused, and OpenSSL never prompts (0.3.0)
  *   public_from_private(set, sk) -> pk     the public key a raw private key holds, after OpenSSL's pairwise check that the
  *                                          key's PK.root is the one its seeds make
  *   sign(set, sk, message, context=b"", *, deterministic=False) -> signature
@@ -176,6 +177,24 @@ done:
     return result;
 }
 
+/* R1143, SERVER 2026-12-02 05:44: with a passphrase the PEM MUST be encrypted. OpenSSL's decoder falls back to a plain
+ * PrivateKeyInfo when the encrypted form does not parse (decode_epki2pki.c), so a decrypted or replaced key file would load
+ * quietly. The PEM's own armour decides, before decoding: it begins with exactly this line and holds no other PEM block. */
+static const char ENCRYPTED_ARMOUR[] = "-----BEGIN ENCRYPTED PRIVATE KEY-----";
+
+static int is_one_encrypted_pem(const unsigned char *pem, size_t len)
+{
+    const size_t armour = sizeof ENCRYPTED_ARMOUR - 1;
+    if (len <= armour || memcmp(pem, ENCRYPTED_ARMOUR, armour) != 0 || (pem[armour] != '\n' && pem[armour] != '\r'))
+        return 0;
+    static const char begin[] = "-----BEGIN ";
+    const size_t blen = sizeof begin - 1;
+    for (size_t i = 1; i + blen <= len; i++)
+        if (memcmp(pem + i, begin, blen) == 0)
+            return 0;                      /* a second block: never let one ride behind the encrypted header */
+    return 1;
+}
+
 /* No passphrase is ever supplied: an encrypted PEM fails to decode, and OpenSSL never prompts on a terminal. */
 static int refuse_passphrase(char *pass, size_t pass_size, size_t *pass_len, const OSSL_PARAM params[], void *arg)
 {
@@ -221,6 +240,10 @@ static PyObject *py_load_private_pem(PyObject *self, PyObject *args, PyObject *k
     }
     if (pass.obj != NULL && (pass.len <= 0 || pass.len > 1024)) {
         PyErr_SetString(Error, "a passphrase is 1 to 1024 bytes");
+        goto done;
+    }
+    if (pass.obj != NULL && !is_one_encrypted_pem(pem.buf, (size_t)pem.len)) {
+        PyErr_SetString(Error, "a passphrase was given, so the PEM must be one ENCRYPTED PRIVATE KEY block; this one is not");
         goto done;
     }
     Py_BEGIN_ALLOW_THREADS
