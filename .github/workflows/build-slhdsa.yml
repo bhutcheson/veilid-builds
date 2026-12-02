@@ -1,0 +1,377 @@
+# .github/workflows/build-slhdsa.yml
+#
+# Build kunuleco_slhdsa: OpenSSL's SLH-DSA (FIPS 205), statically linked, for the Kunuleco node and installer.
+#
+# WHY THIS EXISTS
+# ---------------
+# Kunuleco 0.3.164 (PLAN_POST_QUANTUM_BREAK add.9 §2, Brad 2026-12-01 13:20): B1's release key carries an SLH-DSA-256s
+# signature the node and installer must verify, and B7's dormant commitment needs SLH-DSA key generation and signing in the
+# node. pyca `cryptography` has no SLH-DSA. Brad widened the 12:13 rule for exactly this: OpenSSL 3.5 LTS through the project's
+# own statically linked extension wheel for what pyca lacks. NO ALGORITHM IS OURS: .github/slhdsa/kunuleco_slhdsa.c only binds
+# OpenSSL's SLH-DSA by name (three SHA2 "small" sets, nothing else).
+#
+# ⚠️ ONE OPENSSL LOCK (add.9 §1): OpenSSL, setuptools and the manylinux image come from .github/sqlcipher3/lock.json, the lock
+# sqlcipher3's wheel is built from; this build's own lock (.github/slhdsa/lock.json) holds only its wheel version and sets. A
+# security release bumps that one lock and runs both workflows.
+#
+# ⚠️ SUPPLY CHAIN, exactly as build-sqlcipher3.yml: nothing is fetched by name alone and there is NO fallback. The OpenSSL
+# tarball's sha256 is the lock's AND its signature verifies under the pinned primary fingerprint; every build job re-checks the
+# sha256 after the artifact hop. setuptools and the manylinux image are pinned by hash; NASM (Windows) by trust-on-first-use.
+#
+# ⚠️ EVERY JOB PROVES THE ARTIFACT (.github/scripts/prove_slhdsa.py) in a fresh venv holding only this wheel: the lock's OpenSSL
+# at run time, the three sets and no others, NIST's FIPS 205 vectors (sigVer both ways, deterministic sigGen byte-exact), and
+# add.6 §5's NEGATIVE vectors (one byte flipped in each region of a signature, bad lengths, another key, the wrong context). On
+# Linux a test-only OpenSSL command line, built from the same tarball, and the wheel verify each other's signatures. Then each
+# job checks the module names no shared OpenSSL and exports nothing but PyInit_kunuleco_slhdsa (the node also holds pyca's,
+# CPython's and sqlcipher3's OpenSSL).
+#
+# OpenSSL is configured static, no-dso / no-module / no-autoload-config / no-engine / no-legacy (the lock's options), so the
+# library cannot load code or a config from a file.
+
+name: Build kunuleco_slhdsa Wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag for the release (e.g. slhdsa-0.1.0-kunuleco.1); the wheel version comes from .github/slhdsa/lock.json'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as prerelease'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  # ============================================================
+  # Fetch and VERIFY OpenSSL once
+  # ============================================================
+  sources:
+    name: Fetch and verify OpenSSL
+    runs-on: ubuntu-22.04
+    outputs:
+      manylinux_image: ${{ steps.lock.outputs.manylinux_image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - id: lock
+        run: echo "manylinux_image=$(python3 .github/scripts/lock.py build_tools.manylinux_image)" >> "$GITHUB_OUTPUT"
+
+      - name: OpenSSL -- sha256 AND signature, no fallback
+        run: |
+          set -euo pipefail
+          L() { python3 "$GITHUB_WORKSPACE/.github/scripts/lock.py" "$1"; }
+          URL="$(L openssl.url)"; T="openssl-$(L openssl.version).tar.gz"; SHA="$(L openssl.sha256)"
+          FPR="$(L openssl.signing_key_fingerprint)"
+          mkdir -p sources && cd sources
+          curl -fsSLO "$URL"
+          curl -fsSLO "$URL.asc"
+          echo "$SHA  $T" | sha256sum -c -
+          export GNUPGHOME="$(mktemp -d)"
+          gpg --batch --import ../.github/sqlcipher3/openssl-signing-key.asc
+          gpg --batch --status-fd 1 --verify "$T.asc" "$T" > status.txt
+          cat status.txt
+          PRIMARY="$(awk '$2 == "VALIDSIG" {print $NF}' status.txt)"
+          test -n "$FPR" && test "$PRIMARY" = "$FPR" || { echo "signed by $PRIMARY, not the pinned key"; exit 1; }
+          rm status.txt "$T.asc"
+          tar xzf "$T" --strip-components=1 "openssl-$(L openssl.version)/LICENSE.txt"
+          mv LICENSE.txt OPENSSL_LICENSE.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: slhdsa-sources
+          path: sources
+
+  # ============================================================
+  # Linux x64 -- manylinux_2_28, the image pinned by digest
+  # ============================================================
+  build-linux-x64:
+    name: Build Linux x64
+    needs: sources
+    runs-on: ubuntu-latest
+    container: ${{ needs.sources.outputs.manylinux_image }}
+    env:
+      PY: /opt/python/cp314-cp314/bin/python
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: slhdsa-sources
+          path: sources
+
+      - name: Build OpenSSL (static, from the verified tarball) and a TEST-ONLY command line from the same tarball
+        run: |
+          set -euo pipefail
+          L() { $PY "$GITHUB_WORKSPACE/.github/scripts/lock.py" "$1"; }
+          dnf install -y -q perl-IPC-Cmd perl-Time-Piece
+          V="$(L openssl.version)"; SHA="$(L openssl.sha256)"; OPTS="$(L openssl.configure_options)"; DIR="$(L openssl.openssldir)"
+          test -n "$OPTS" -a -n "$DIR"
+          T="sources/openssl-$V.tar.gz"
+          echo "$SHA  $T" | sha256sum -c -
+          mkdir lib cli
+          tar xzf "$T" -C lib
+          tar xzf "$T" -C cli
+          ( cd "lib/openssl-$V" && ./Configure linux-x86_64 $OPTS -fPIC --prefix="$GITHUB_WORKSPACE/ossl" --openssldir="$DIR" --libdir=lib \
+            && make -j"$(nproc)" > ../make.log 2>&1 || { tail -80 ../make.log; exit 1; } ; make install_sw > /dev/null )
+          # The command line: the lock's options without `no-apps`, used only by the prove step, never shipped.
+          CLI_OPTS="$(echo "$OPTS" | sed 's/no-apps//')"
+          ( cd "cli/openssl-$V" && ./Configure linux-x86_64 $CLI_OPTS --prefix="$GITHUB_WORKSPACE/ossl-cli" --openssldir="$DIR" --libdir=lib \
+            && make -j"$(nproc)" > ../make.log 2>&1 || { tail -80 ../make.log; exit 1; } ; make install_sw > /dev/null )
+          "$GITHUB_WORKSPACE/ossl-cli/bin/openssl" version
+
+      - name: Build the wheel
+        run: |
+          set -euo pipefail
+          L() { $PY "$GITHUB_WORKSPACE/.github/scripts/lock.py" "$1"; }
+          printf 'setuptools==%s --hash=sha256:%s\n' "$(L build_tools.setuptools.version)" "$(L build_tools.setuptools.sha256)" > req.txt
+          $PY -m pip install -q --require-hashes --no-deps -r req.txt
+          WV="$($PY -c 'import json;print(json.load(open(".github/slhdsa/lock.json"))["wheel_version"])')"
+          mkdir tree && cp .github/slhdsa/setup.py .github/slhdsa/kunuleco_slhdsa.c sources/OPENSSL_LICENSE.txt tree/
+          cd tree
+          OPENSSL_PREFIX="$GITHUB_WORKSPACE/ossl" WHEEL_VERSION="$WV" $PY -m pip wheel --no-build-isolation --no-deps -w ../raw .
+          cd ..
+          auditwheel show raw/*.whl
+          auditwheel repair --plat manylinux_2_28_x86_64 -w dist raw/*.whl
+          ls -la dist
+
+      - name: PROVE it (a fresh venv, this wheel only; both ways with OpenSSL's command line)
+        run: |
+          set -euo pipefail
+          $PY -m venv /tmp/probe
+          /tmp/probe/bin/pip install -q --no-deps --no-index dist/*.whl
+          /tmp/probe/bin/python -I .github/scripts/prove_slhdsa.py "$PWD/.github/sqlcipher3/lock.json" "$PWD/.github/slhdsa/lock.json" \
+            "$PWD/.github/slhdsa/vectors.json" "$GITHUB_WORKSPACE/ossl-cli/bin/openssl"
+          SO="$(find /tmp/probe -name 'kunuleco_slhdsa*.so')"
+          readelf -d "$SO" | grep NEEDED
+          ! readelf -d "$SO" | grep -E 'NEEDED.*lib(crypto|ssl)'
+          nm -D --defined-only "$SO"
+          test "$(nm -D --defined-only "$SO" | awk '$2 == "T" {print $3}')" = "PyInit_kunuleco_slhdsa"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wheel-linux-x64
+          path: dist/*.whl
+
+  # ============================================================
+  # macOS x64 / ARM64
+  # ============================================================
+  build-macos:
+    name: Build ${{ matrix.label }}
+    needs: sources
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            label: macOS x64
+            slug: macos-x64
+            arch: x86_64
+            target: darwin64-x86_64-cc
+            deployment: '10.15'
+          - os: macos-15
+            label: macOS ARM64
+            slug: macos-arm64
+            arch: arm64
+            target: darwin64-arm64-cc
+            deployment: '11.0'
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment }}
+      ARCHFLAGS: -arch ${{ matrix.arch }}
+      _PYTHON_HOST_PLATFORM: macosx-${{ matrix.deployment }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.14'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: slhdsa-sources
+          path: sources
+
+      - name: Build OpenSSL (static, from the verified tarball)
+        run: |
+          set -euo pipefail
+          L() { python "$GITHUB_WORKSPACE/.github/scripts/lock.py" "$1"; }
+          V="$(L openssl.version)"; SHA="$(L openssl.sha256)"; OPTS="$(L openssl.configure_options)"; DIR="$(L openssl.openssldir)"
+          test -n "$OPTS" -a -n "$DIR"
+          T="sources/openssl-$V.tar.gz"
+          echo "$SHA  $T" | shasum -a 256 -c -
+          tar xzf "$T"
+          cd "openssl-$V"
+          ./Configure ${{ matrix.target }} $OPTS --prefix="$GITHUB_WORKSPACE/ossl" --openssldir="$DIR" --libdir=lib
+          make -j"$(sysctl -n hw.ncpu)" > ../ossl-make.log 2>&1 || { tail -80 ../ossl-make.log; exit 1; }
+          make install_sw > /dev/null
+          lipo -info "$GITHUB_WORKSPACE/ossl/lib/libcrypto.a"
+
+      - name: Build the wheel
+        run: |
+          set -euo pipefail
+          L() { python "$GITHUB_WORKSPACE/.github/scripts/lock.py" "$1"; }
+          printf 'setuptools==%s --hash=sha256:%s\n' "$(L build_tools.setuptools.version)" "$(L build_tools.setuptools.sha256)" > req.txt
+          python -m pip install -q --require-hashes --no-deps -r req.txt
+          WV="$(python -c 'import json;print(json.load(open(".github/slhdsa/lock.json"))["wheel_version"])')"
+          mkdir tree && cp .github/slhdsa/setup.py .github/slhdsa/kunuleco_slhdsa.c sources/OPENSSL_LICENSE.txt tree/
+          cd tree
+          OPENSSL_PREFIX="$GITHUB_WORKSPACE/ossl" WHEEL_VERSION="$WV" python -m pip wheel --no-build-isolation --no-deps -w ../dist .
+          ls -la ../dist
+
+      - name: PROVE it (a fresh venv, this wheel only)
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/probe
+          /tmp/probe/bin/pip install -q --no-deps --no-index dist/*.whl
+          /tmp/probe/bin/python -I .github/scripts/prove_slhdsa.py "$PWD/.github/sqlcipher3/lock.json" "$PWD/.github/slhdsa/lock.json" \
+            "$PWD/.github/slhdsa/vectors.json"
+          SO="$(find /tmp/probe -name 'kunuleco_slhdsa*.so')"
+          otool -L "$SO"
+          ! otool -L "$SO" | grep -E 'lib(crypto|ssl)'
+          nm -gU "$SO"
+          test "$(nm -gU "$SO" | awk '{print $3}')" = "_PyInit_kunuleco_slhdsa"
+          case "$(lipo -archs "$SO")" in ${{ matrix.arch }}) ;; *) echo "wrong arch"; exit 1;; esac
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wheel-${{ matrix.slug }}
+          path: dist/*.whl
+
+  # ============================================================
+  # Windows x64 -- MSVC, Strawberry Perl, NASM pinned by hash
+  # ============================================================
+  build-windows-x64:
+    name: Build Windows x64
+    needs: sources
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.14'
+          architecture: x64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: slhdsa-sources
+          path: sources
+
+      - name: NASM (sha256-pinned) and the OpenSSL source
+        shell: bash
+        run: |
+          set -euo pipefail
+          L() { python "$GITHUB_WORKSPACE/.github/scripts/lock.py" "$1"; }
+          NURL="$(L build_tools.nasm.url)"; NSHA="$(L build_tools.nasm.sha256)"; NV="$(L build_tools.nasm.version)"
+          V="$(L openssl.version)"; SHA="$(L openssl.sha256)"; OPTS="$(L openssl.configure_options)"
+          test -n "$OPTS"
+          curl -fsSLo nasm.zip "$NURL"
+          echo "$NSHA  nasm.zip" | sha256sum -c -
+          unzip -q nasm.zip -d nasm
+          echo "$PWD/nasm/nasm-$NV" >> "$GITHUB_PATH"
+          T="sources/openssl-$V.tar.gz"
+          echo "$SHA  $T" | sha256sum -c -
+          tar xzf "$T"
+          mv "openssl-$V" openssl-src
+          echo "OSSL_OPTS=$OPTS" >> "$GITHUB_ENV"
+
+      - name: Build OpenSSL (static)
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set VS=%%i
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          where perl nasm nmake
+          cd openssl-src
+          C:\Strawberry\perl\bin\perl.exe Configure VC-WIN64A %OSSL_OPTS% --prefix=%GITHUB_WORKSPACE%\ossl --openssldir=C:\nonexistent\kunuleco-openssl --libdir=lib || exit /b 1
+          nmake /nologo > ..\ossl-make.log 2>&1 || (powershell -Command "Get-Content ..\ossl-make.log -Tail 80" & exit /b 1)
+          nmake /nologo install_sw > NUL || exit /b 1
+
+      - name: Build the wheel
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set VS=%%i
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          for /f "usebackq delims=" %%v in (`python .github\scripts\lock.py build_tools.setuptools.version`) do set STV=%%v
+          for /f "usebackq delims=" %%h in (`python .github\scripts\lock.py build_tools.setuptools.sha256`) do set STH=%%h
+          for /f "usebackq delims=" %%w in (`python -c "import json;print(json.load(open('.github/slhdsa/lock.json'))['wheel_version'])"`) do set WHEEL_VERSION=%%w
+          echo setuptools==%STV% --hash=sha256:%STH%> req.txt
+          python -m pip install -q --require-hashes --no-deps -r req.txt || exit /b 1
+          mkdir tree
+          copy .github\slhdsa\setup.py tree\ && copy .github\slhdsa\kunuleco_slhdsa.c tree\ && copy sources\OPENSSL_LICENSE.txt tree\
+          cd tree
+          set OPENSSL_PREFIX=%GITHUB_WORKSPACE%\ossl
+          set DISTUTILS_USE_SDK=1
+          python -m pip wheel --no-build-isolation --no-deps -w ..\dist . || exit /b 1
+
+      - name: PROVE it (a fresh venv, this wheel only)
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set VS=%%i
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          python -m venv %RUNNER_TEMP%\probe || exit /b 1
+          for %%f in (dist\*.whl) do %RUNNER_TEMP%\probe\Scripts\pip install -q --no-deps --no-index %%f || exit /b 1
+          %RUNNER_TEMP%\probe\Scripts\python -I .github\scripts\prove_slhdsa.py %CD%\.github\sqlcipher3\lock.json %CD%\.github\slhdsa\lock.json %CD%\.github\slhdsa\vectors.json || exit /b 1
+          for /r %RUNNER_TEMP%\probe %%p in (kunuleco_slhdsa*.pyd) do (dumpbin /nologo /dependents "%%p" & dumpbin /nologo /dependents "%%p" | findstr /i "libcrypto libssl" && exit /b 1)
+          for /r %RUNNER_TEMP%\probe %%p in (kunuleco_slhdsa*.pyd) do (dumpbin /nologo /exports "%%p" & dumpbin /nologo /exports "%%p" | findstr /r /c:" EVP_" /c:" OPENSSL_" /c:" OSSL_" && exit /b 1)
+          exit /b 0
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wheel-windows-x64
+          path: dist/*.whl
+
+  # ============================================================
+  # Release
+  # ============================================================
+  create-release:
+    name: Create Release
+    needs: [sources, build-linux-x64, build-macos, build-windows-x64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          pattern: wheel-*
+          merge-multiple: true
+
+      - name: Hash, and record what went in
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cp artifacts/*.whl release/
+          cp .github/sqlcipher3/lock.json release/BUILD_LOCK_OPENSSL.json
+          cp .github/slhdsa/lock.json release/BUILD_LOCK.json
+          cd release
+          ls -1 *.whl | wc -l | grep -qx 4 || { echo "expected 4 wheels"; ls; exit 1; }
+          # These are the hashes the node's installer manifest pins. Do NOT hand-copy them.
+          sha256sum * | tee SHA256SUMS.txt
+
+      - name: Publish the release (gh, the runner's own)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          test -n "$TAG"
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          ## kunuleco_slhdsa for Kunuleco (0.3.164, PLAN_POST_QUANTUM_BREAK add.9 §2)
+
+          OpenSSL's SLH-DSA (FIPS 205), the three SHA2 "small" sets only, bound by a small C extension over EVP and statically
+          linked against **OpenSSL 3.5.10 (LTS) built from source** here, from the same lock as sqlcipher3's
+          (`BUILD_LOCK_OPENSSL.json`); the tarball's signature was verified against its release key. No algorithm is the project's.
+
+          OpenSSL is configured static with `no-dso no-module no-autoload-config no-engine no-legacy`, and the module exports
+          nothing but `PyInit_kunuleco_slhdsa`.
+
+          **Every wheel was installed into a fresh venv on the runner that built it and probed:** the OpenSSL version at run
+          time, the three sets and no others, NIST's FIPS 205 vectors, negative vectors in every region of a signature, and on
+          Linux both directions against OpenSSL's own command line.
+
+          Licences: OpenSSL Apache-2.0 (`OPENSSL_LICENSE.txt`, inside each wheel). `SHA256SUMS.txt` holds the hashes for the
+          node's installer manifest.
+          EOF
+          extra=()
+          [ "$PRERELEASE" = "true" ] && extra+=(--prerelease)
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "kunuleco_slhdsa for Kunuleco ($TAG)" --notes-file "$RUNNER_TEMP/notes.md" "${extra[@]}"
