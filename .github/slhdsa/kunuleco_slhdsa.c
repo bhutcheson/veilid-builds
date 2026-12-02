@@ -12,10 +12,12 @@
  *   openssl_version() -> str               the linked OpenSSL's own version string
  *   generate(set, sk_out) -> pk            a fresh random key pair; the private key is written INTO sk_out, a writable
  *                                          buffer of exactly 4n bytes the caller owns and clears; the public key returned
- *   load_private_pem(set, pem, sk_out) -> pk
- *                                          an unencrypted PKCS#8 PEM private key of that set (the ceremony's `openssl
- *                                          genpkey` output), decoded by OpenSSL from memory; checked pairwise; written into
- *                                          sk_out as generate does. An encrypted PEM is refused (no passphrase is asked for)
+ *   load_private_pem(set, pem, sk_out, passphrase=None) -> pk
+ *                                          a PKCS#8 PEM private key of that set (the ceremony's `openssl genpkey` output),
+ *                                          decoded by OpenSSL from memory; checked pairwise; written into sk_out as generate
+ *                                          does. An ENCRYPTED PKCS#8 PEM is decrypted by OpenSSL's own decoder with the given
+ *                                          passphrase, a bytearray the caller clears (bytes and str are refused); with no
+ *                                          passphrase an encrypted PEM is refused, and OpenSSL never prompts (0.3.0)
  *   public_from_private(set, sk) -> pk     the public key a raw private key holds, after OpenSSL's pairwise check that the
  *                                          key's PK.root is the one its seeds make
  *   sign(set, sk, message, context=b"", *, deterministic=False) -> signature
@@ -185,13 +187,22 @@ static int refuse_passphrase(char *pass, size_t pass_size, size_t *pass_len, con
     return 0;
 }
 
-static PyObject *py_load_private_pem(PyObject *self, PyObject *args)
+static PyObject *py_load_private_pem(PyObject *self, PyObject *args, PyObject *kw)
 {
     (void)self;
+    static char *kwlist[] = {"set", "pem", "sk_out", "passphrase", NULL};
     const char *name;
-    Py_buffer pem, sk_out;
-    if (!PyArg_ParseTuple(args, "sy*w*", &name, &pem, &sk_out))
+    Py_buffer pem, sk_out, pass = {0};
+    PyObject *pass_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "sy*w*|O", kwlist, &name, &pem, &sk_out, &pass_obj))
         return NULL;
+    /* The passphrase must be a WRITABLE buffer (a bytearray), so the caller can clear it: bytes and str are refused. */
+    if (pass_obj != Py_None && PyObject_GetBuffer(pass_obj, &pass, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) {
+        PyBuffer_Release(&pem);
+        PyBuffer_Release(&sk_out);
+        PyErr_SetString(PyExc_TypeError, "passphrase must be a bytearray the caller clears, or None");
+        return NULL;
+    }
     const slh_set *s = set_or_error(name);
     PyObject *result = NULL;
     OSSL_DECODER_CTX *dctx = NULL;
@@ -208,25 +219,36 @@ static PyObject *py_load_private_pem(PyObject *self, PyObject *args)
         PyErr_SetString(Error, "not a PEM private key of a plausible size");
         goto done;
     }
+    if (pass.obj != NULL && (pass.len <= 0 || pass.len > 1024)) {
+        PyErr_SetString(Error, "a passphrase is 1 to 1024 bytes");
+        goto done;
+    }
     Py_BEGIN_ALLOW_THREADS
     const unsigned char *data = pem.buf;
     size_t len = (size_t)pem.len;
     dctx = OSSL_DECODER_CTX_new_for_pkey(&pkey, "PEM", NULL, s->name, EVP_PKEY_KEYPAIR, libctx, NULL);
-    ok = dctx != NULL && OSSL_DECODER_CTX_set_passphrase_cb(dctx, refuse_passphrase, NULL) > 0
+    /* With a passphrase, OpenSSL's own PKCS#8 decryption (it keeps a copy it clears on free); without, a callback that refuses. */
+    ok = dctx != NULL
+         && (pass.obj != NULL ? OSSL_DECODER_CTX_set_passphrase(dctx, pass.buf, (size_t)pass.len)
+                              : OSSL_DECODER_CTX_set_passphrase_cb(dctx, refuse_passphrase, NULL)) > 0
          && OSSL_DECODER_from_data(dctx, &data, &len) > 0 && pkey != NULL && EVP_PKEY_is_a(pkey, s->name)
          && pairwise_ok(pkey) && export_pair(s, pkey, &sk_out, pk, sizeof pk);
     Py_END_ALLOW_THREADS
     if (!ok) {
         OPENSSL_cleanse(sk_out.buf, (size_t)sk_out.len);
-        ossl_error("not an unencrypted PEM private key of this set that OpenSSL accepts");
+        ossl_error("not a PEM private key of this set that OpenSSL accepts (or the passphrase is wrong, or missing)");
         goto done;
     }
     result = PyBytes_FromStringAndSize((const char *)pk, (Py_ssize_t)(2 * s->n));
 done:
+    if (result == NULL)                    /* every refusal, before decoding or after: the caller's buffer leaves zeroed */
+        OPENSSL_cleanse(sk_out.buf, (size_t)sk_out.len);
     OSSL_DECODER_CTX_free(dctx);
     EVP_PKEY_free(pkey);
     PyBuffer_Release(&pem);
     PyBuffer_Release(&sk_out);
+    if (pass.obj != NULL)
+        PyBuffer_Release(&pass);
     return result;
 }
 
@@ -382,8 +404,9 @@ done:
 static PyMethodDef methods[] = {
     {"openssl_version", py_openssl_version, METH_NOARGS, "The linked OpenSSL's version string."},
     {"generate", py_generate, METH_VARARGS, "generate(set, sk_out) -> pk: a random key pair, the private key written into sk_out."},
-    {"load_private_pem", py_load_private_pem, METH_VARARGS,
-     "load_private_pem(set, pem, sk_out) -> pk: an unencrypted PKCS#8 PEM of that set, checked pairwise, into sk_out."},
+    {"load_private_pem", (PyCFunction)(void (*)(void))py_load_private_pem, METH_VARARGS | METH_KEYWORDS,
+     "load_private_pem(set, pem, sk_out, passphrase=None) -> pk: a PKCS#8 PEM of that set (encrypted with a bytearray "
+     "passphrase), checked pairwise, into sk_out."},
     {"public_from_private", py_public_from_private, METH_VARARGS,
      "public_from_private(set, sk) -> pk: the public key, after OpenSSL's pairwise check."},
     {"sign", (PyCFunction)(void (*)(void))py_sign, METH_VARARGS | METH_KEYWORDS,

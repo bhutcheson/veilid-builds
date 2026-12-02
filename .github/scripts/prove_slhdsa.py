@@ -14,8 +14,9 @@ What it asserts, in order:
    `deterministic` is keyword-only.
 4. NIST's FIPS 205 vectors (a subset of the node's fixture): sigVer accepted exactly when NIST says, deterministic sigGen byte-exact,
    and every keyGen case's public key from its private key through OpenSSL's pairwise check (a flipped PK.root refused).
-4b. load_private_pem: the CLI-made PEM test keys give their printed public keys; an encrypted PEM and another set's are refused,
-   and the caller's buffer is left zeroed.
+4b. load_private_pem: the CLI-made PEM test keys give their printed public keys; the CLI-encrypted one decrypts (OpenSSL's own
+   PKCS#8 decryption) with its passphrase as a bytearray; with none, a wrong one, bytes or str it is refused; another set's PEM is
+   refused; and a refused load leaves the caller's buffer zeroed.
 5. A generated key has FIPS 205's layout, signs (hedged: two signatures differ) and verifies, and the caller's key is unchanged.
 6. NEGATIVE: one byte flipped in each region of the signature (R, FORS, the hypertree's layers), a truncated and an over-long
    signature, a public key of the wrong length, another public key and the wrong context are all refused, and a context over
@@ -123,7 +124,27 @@ def main(sqlcipher_lock, slh_lock, vectors, openssl_cli=None):
         for i in range(len(sk)):
             sk[i] = 0
     enc = v["pem"]["encrypted"]
-    for what, pem_name, pem in (("an encrypted PEM", enc["parameterSet"], enc["pem"]),
+    n = PARAMS[enc["parameterSet"]][0]
+    sk, pw = bytearray(4 * n), bytearray(enc["passphrase"].encode())
+    check(m.load_private_pem(enc["parameterSet"], enc["pem"].encode(), sk, pw) == bytes.fromhex(enc["pk"]),
+          "an encrypted PEM decrypts with its passphrase (a bytearray) to its printed public key")
+    for i in range(len(sk)):
+        sk[i] = 0
+    for i in range(len(pw)):
+        pw[i] = 0
+    out = bytearray(4 * n)
+    try:
+        m.load_private_pem(enc["parameterSet"], enc["pem"].encode(), out, bytearray(b"not-the-passphrase"))
+        raise SystemExit("FAIL: a wrong passphrase decrypted")
+    except m.Error:
+        check(not any(out), "a wrong passphrase is refused, and the buffer is left zeroed")
+    for kind in (enc["passphrase"].encode(), enc["passphrase"]):
+        try:
+            m.load_private_pem(enc["parameterSet"], enc["pem"].encode(), bytearray(4 * n), kind)
+            raise SystemExit(f"FAIL: a {type(kind).__name__} passphrase was taken")
+        except TypeError:
+            check(True, f"a {type(kind).__name__} passphrase is refused (the caller could not clear it)")
+    for what, pem_name, pem in (("an encrypted PEM with no passphrase", enc["parameterSet"], enc["pem"]),
                                 ("another set's PEM", "SLH-DSA-SHA2-256s", v["pem"]["keys"]["SLH-DSA-SHA2-128s"]["pem"]),
                                 ("not a PEM", "SLH-DSA-SHA2-256s", "garbage")):
         out = bytearray(4 * PARAMS[pem_name][0])
@@ -180,6 +201,13 @@ def main(sqlcipher_lock, slh_lock, vectors, openssl_cli=None):
                 fresh = bytearray(4 * n)
                 check(m.load_private_pem(name, open(p("k.pem"), "rb").read(), fresh) == cli_pk,
                       f"{name}: a fresh genpkey PEM loads to the CLI's public key")
+                subprocess.run([openssl_cli, "pkcs8", "-topk8", "-in", p("k.pem"), "-v2", "aes-256-cbc", "-v2prf", "hmacWithSHA256",
+                                "-passout", "pass:fresh-ceremony-test", "-out", p("k_enc.pem")], check=True)
+                pw = bytearray(b"fresh-ceremony-test")
+                check(m.load_private_pem(name, open(p("k_enc.pem"), "rb").read(), fresh, pw) == cli_pk,
+                      f"{name}: the same key, encrypted by the CLI (PKCS#8 v2, AES-256-CBC), decrypts to the CLI's public key")
+                for i in range(len(pw)):
+                    pw[i] = 0
                 for i in range(len(fresh)):
                     fresh[i] = 0
         for i in range(len(sk)):

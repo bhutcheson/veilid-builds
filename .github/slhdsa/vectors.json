@@ -446,7 +446,7 @@
   }
  ],
  "pem": {
-  "_about": "TEST KEYS, never used for anything: PKCS#8 PEMs made by OpenSSL 3.5.10's own command line (`openssl genpkey`), the ceremony's form, with each public key as `pkey -text_pub` printed it. 256s_encrypted is `-aes256 -pass pass:kunuleco-test`, which load_private_pem must refuse (it asks for no passphrase).",
+  "_about": "TEST KEYS, never used for anything: PKCS#8 PEMs made by OpenSSL 3.5.10's own command line (`openssl genpkey`), the ceremony's form, with each public key as `pkey -text_pub` printed it. 256s_encrypted is `-aes256 -pass pass:kunuleco-test`, which load_private_pem (0.3.0) decrypts through OpenSSL's own decoder with that passphrase and refuses with none or a wrong one.",
   "openssl": "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)",
   "keys": {
    "SLH-DSA-SHA2-128s": {
@@ -464,7 +464,9 @@
   },
   "encrypted": {
    "parameterSet": "SLH-DSA-SHA2-256s",
-   "pem": "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIBBDBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQLsMJ5t24PQvE8Qaa\nxoucVQICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEHARvN2ZOfcI8xmP\nPPxIvHQEgaBdUdbWIU4iFtVBnf1LxfCaDo1WXKLUx30wjgOLinv3aTCox1uo5EHw\nuqrbQEZu/UYE1xZqMmJQyf8H1T9VOLfSrVvqL3VCNcsgM7YReRhL4CfU9qDyJDXF\nivmHQkBvCRHO+Ymhuaqr5ZMHG6XARrUSuVi+Y+vUbUyFvyazWmCbaThdHzrPR+ZB\n9bHpOXHe+7DRbH9CP2YVMtooloNY6rSO\n-----END ENCRYPTED PRIVATE KEY-----\n"
+   "pem": "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIBBDBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQLsMJ5t24PQvE8Qaa\nxoucVQICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEHARvN2ZOfcI8xmP\nPPxIvHQEgaBdUdbWIU4iFtVBnf1LxfCaDo1WXKLUx30wjgOLinv3aTCox1uo5EHw\nuqrbQEZu/UYE1xZqMmJQyf8H1T9VOLfSrVvqL3VCNcsgM7YReRhL4CfU9qDyJDXF\nivmHQkBvCRHO+Ymhuaqr5ZMHG6XARrUSuVi+Y+vUbUyFvyazWmCbaThdHzrPR+ZB\n9bHpOXHe+7DRbH9CP2YVMtooloNY6rSO\n-----END ENCRYPTED PRIVATE KEY-----\n",
+   "passphrase": "kunuleco-test",
+   "pk": "780b71d98be3776a06b4c79174b9f6eea97f60254bbe944aecd8ac4da343e3cbf1a7fd7a2de212eef531405c0bce862167104f08d699946736cf6b80c78ca30f"
   }
  }
 }

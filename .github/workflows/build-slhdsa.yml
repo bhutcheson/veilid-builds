@@ -361,7 +361,7 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<'EOF'
           ## kunuleco_slhdsa for Kunuleco (0.3.164, PLAN_POST_QUANTUM_BREAK add.9 §2)
 
-          OpenSSL's SLH-DSA (FIPS 205), the three SHA2 "small" sets only (generate, load_private_pem, public_from_private with
+          OpenSSL's SLH-DSA (FIPS 205), the three SHA2 "small" sets only (generate, load_private_pem with OpenSSL's own encrypted-PKCS#8 decryption, public_from_private with
           OpenSSL's pairwise check, sign, verify; one exception type), bound by a small C extension over EVP and statically
           linked against **OpenSSL 3.5.10 (LTS) built from source** here, from the same lock as sqlcipher3's
           (`BUILD_LOCK_OPENSSL.json`); the tarball's signature was verified against its release key. No algorithm is the project's.

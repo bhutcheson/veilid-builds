@@ -1,6 +1,6 @@
 {
  "_note": "kunuleco_slhdsa (Kunuleco 0.3.164, PLAN_POST_QUANTUM_BREAK add.9 §2). OpenSSL, the build tools and the manylinux image come from ../sqlcipher3/lock.json, the ONE OpenSSL lock every OpenSSL the node ships shares (add.9 §1): a security release bumps that lock and runs both workflows.",
- "wheel_version": "0.2.0+kunuleco.1",
+ "wheel_version": "0.3.0+kunuleco.1",
  "module": "kunuleco_slhdsa",
  "sets": ["SLH-DSA-SHA2-128s", "SLH-DSA-SHA2-192s", "SLH-DSA-SHA2-256s"]
 }
