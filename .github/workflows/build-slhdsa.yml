@@ -43,6 +43,10 @@ on:
         default: false
         type: boolean
 
+# R1140 (REVIEW 2026-12-02): the build jobs read only; create-release alone takes contents: write.
+permissions:
+  contents: read
+
 jobs:
   # ============================================================
   # Fetch and VERIFY OpenSSL once
