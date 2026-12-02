@@ -361,7 +361,8 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<'EOF'
           ## kunuleco_slhdsa for Kunuleco (0.3.164, PLAN_POST_QUANTUM_BREAK add.9 §2)
 
-          OpenSSL's SLH-DSA (FIPS 205), the three SHA2 "small" sets only, bound by a small C extension over EVP and statically
+          OpenSSL's SLH-DSA (FIPS 205), the three SHA2 "small" sets only (generate, load_private_pem, public_from_private with
+          OpenSSL's pairwise check, sign, verify; one exception type), bound by a small C extension over EVP and statically
           linked against **OpenSSL 3.5.10 (LTS) built from source** here, from the same lock as sqlcipher3's
           (`BUILD_LOCK_OPENSSL.json`); the tarball's signature was verified against its release key. No algorithm is the project's.
 
@@ -369,8 +370,9 @@ jobs:
           nothing but `PyInit_kunuleco_slhdsa`.
 
           **Every wheel was installed into a fresh venv on the runner that built it and probed:** the OpenSSL version at run
-          time, the three sets and no others, NIST's FIPS 205 vectors, negative vectors in every region of a signature, and on
-          Linux both directions against OpenSSL's own command line.
+          time, the three sets and no others, NIST's FIPS 205 vectors (keyGen through the pairwise check, sigVer, deterministic
+          sigGen), PEM test keys, negative vectors in every region of a signature, and on Linux both directions against OpenSSL's
+          own command line, which also replays every NIST keyGen seed. The wheel has no seeded key generation.
 
           Licences: OpenSSL Apache-2.0 (`OPENSSL_LICENSE.txt`, inside each wheel). `SHA256SUMS.txt` holds the hashes for the
           node's installer manifest.

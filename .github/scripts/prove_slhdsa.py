@@ -10,13 +10,19 @@ same verified tarball (Linux): when given, it signs and the wheel verifies, and 
 What it asserts, in order:
 1. The module that imports is the venv's own, and the wheel holds exactly one extension module.
 2. The linked OpenSSL is the lock's version, at run time (OpenSSL_version).
-3. The sets are exactly the lock's three; any other set or algorithm is refused.
-4. NIST's FIPS 205 vectors (a subset of the node's fixture): sigVer accepted exactly when NIST says, deterministic sigGen byte-exact.
+3. The sets are exactly the lock's three; any other set or algorithm is refused with the module's one exception, `Error`;
+   `deterministic` is keyword-only.
+4. NIST's FIPS 205 vectors (a subset of the node's fixture): sigVer accepted exactly when NIST says, deterministic sigGen byte-exact,
+   and every keyGen case's public key from its private key through OpenSSL's pairwise check (a flipped PK.root refused).
+4b. load_private_pem: the CLI-made PEM test keys give their printed public keys; an encrypted PEM and another set's are refused,
+   and the caller's buffer is left zeroed.
 5. A generated key has FIPS 205's layout, signs (hedged: two signatures differ) and verifies, and the caller's key is unchanged.
 6. NEGATIVE: one byte flipped in each region of the signature (R, FORS, the hypertree's layers), a truncated and an over-long
    signature, a public key of the wrong length, another public key and the wrong context are all refused, and a context over
    255 bytes is refused by sign and verify.
-7. With a CLI: OpenSSL's own pkeyutl and the wheel verify each other's signatures, under a context.
+7. With a CLI: OpenSSL's own pkeyutl and the wheel verify each other's signatures, under a context; a fresh `genpkey` PEM loads
+   to the CLI's public key; and every ACVP keyGen seed, replayed through `genpkey -pkeyopt hexseed:`, gives NIST's sk and pk (the
+   wheel has no seeded key generation, SERVER 2026-12-02 05:35, so FIPS 205 keyGen is checked on the same OpenSSL here).
 
 Step 6 is what makes the rest mean something: a verifier that accepts everything passes steps 4 and 5's positive halves.
 
@@ -68,10 +74,16 @@ def main(sqlcipher_lock, slh_lock, vectors, openssl_cli=None):
                      lambda: m.verify(name, bytes(32), b"m", bytes(7856))):
             try:
                 call()
-            except ValueError:
+            except m.Error:
                 continue
             raise SystemExit(f"FAIL: {name!r} was not refused")
-    check(True, f"every other set or algorithm is refused: {REFUSED}")
+    check(True, f"every other set or algorithm is refused with kunuleco_slhdsa.Error: {REFUSED}")
+    check(issubclass(m.Error, Exception) and m.Error.__module__ == "kunuleco_slhdsa", "Error is the module's own exception")
+    try:
+        m.sign("SLH-DSA-SHA2-128s", bytes(64), b"m", b"", True)
+        raise SystemExit("FAIL: a positional deterministic was taken")
+    except TypeError:
+        check(True, "deterministic is keyword-only")
 
     v = json.load(open(vectors))
     n_ver = 0
@@ -86,6 +98,40 @@ def main(sqlcipher_lock, slh_lock, vectors, openssl_cli=None):
             sig = m.sign(g["parameterSet"], bytes.fromhex(t["sk"]), bytes.fromhex(t["message"]), bytes.fromhex(t["context"]),
                          deterministic=True)
             check(sig == bytes.fromhex(t["signature"]), f"NIST sigGen {g['parameterSet']} tcId {t['tcId']} byte-exact")
+
+    n_kg = 0
+    for g in v["keyGen"]:
+        for t in g["tests"]:
+            sk = bytes.fromhex(t["sk"])
+            check(m.public_from_private(g["parameterSet"], sk) == bytes.fromhex(t["pk"]),
+                  f"NIST keyGen {g['parameterSet']} tcId {t['tcId']}: public_from_private gives NIST's pk")
+            n_kg += 1
+        bad = bytearray(sk)
+        bad[-1] ^= 1
+        try:
+            m.public_from_private(g["parameterSet"], bytes(bad))
+            raise SystemExit(f"FAIL: {g['parameterSet']}: a flipped PK.root passed the pairwise check")
+        except m.Error:
+            check(True, f"{g['parameterSet']}: a flipped PK.root is refused by the pairwise check")
+
+    for name, key in v["pem"]["keys"].items():
+        n = PARAMS[name][0]
+        sk = bytearray(4 * n)
+        check(m.load_private_pem(name, key["pem"].encode(), sk) == bytes.fromhex(key["pk"]),
+              f"{name}: the CLI's PEM loads to its printed public key")
+        check(m.public_from_private(name, bytes(sk)) == bytes.fromhex(key["pk"]), f"{name}: and its private key holds it")
+        for i in range(len(sk)):
+            sk[i] = 0
+    enc = v["pem"]["encrypted"]
+    for what, pem_name, pem in (("an encrypted PEM", enc["parameterSet"], enc["pem"]),
+                                ("another set's PEM", "SLH-DSA-SHA2-256s", v["pem"]["keys"]["SLH-DSA-SHA2-128s"]["pem"]),
+                                ("not a PEM", "SLH-DSA-SHA2-256s", "garbage")):
+        out = bytearray(4 * PARAMS[pem_name][0])
+        try:
+            m.load_private_pem(pem_name, pem.encode(), out)
+            raise SystemExit(f"FAIL: load_private_pem took {what}")
+        except m.Error:
+            check(not any(out), f"load_private_pem refuses {what}, and leaves the buffer zeroed")
 
     for name, (n, d, hp, a, k, ln, size) in PARAMS.items():
         sk = bytearray(4 * n)
@@ -110,7 +156,7 @@ def main(sqlcipher_lock, slh_lock, vectors, openssl_cli=None):
         try:
             m.sign(name, sk, msg, bytes(256))
             raise SystemExit(f"FAIL: {name}: sign took a 256-byte context")
-        except ValueError:
+        except m.Error:
             check(True, f"{name}: sign refuses a context over 255 bytes")
 
         if openssl_cli:
@@ -131,9 +177,29 @@ def main(sqlcipher_lock, slh_lock, vectors, openssl_cli=None):
                                     "-in", p("m"), "-rawin", "-sigfile", p("s1"), "-pkeyopt", "hexcontext-string:" + ctx.hex()],
                                    capture_output=True, text=True)
                 check(r.returncode == 0 and "Verified Successfully" in r.stdout, f"{name}: the wheel signs, the CLI verifies")
+                fresh = bytearray(4 * n)
+                check(m.load_private_pem(name, open(p("k.pem"), "rb").read(), fresh) == cli_pk,
+                      f"{name}: a fresh genpkey PEM loads to the CLI's public key")
+                for i in range(len(fresh)):
+                    fresh[i] = 0
         for i in range(len(sk)):
             sk[i] = 0
-    print(f"PASS: {n_ver} NIST sigVer cases, {sum(len(g['tests']) for g in v['sigGen'])} sigGen, three sets, negatives"
+    if openssl_cli:
+        for g in v["keyGen"]:
+            for t in g["tests"]:
+                with tempfile.TemporaryDirectory() as tmp:
+                    pem = os.path.join(tmp, "k.pem")
+                    subprocess.run([openssl_cli, "genpkey", "-algorithm", g["parameterSet"], "-pkeyopt",
+                                    "hexseed:" + t["skSeed"] + t["skPrf"] + t["pkSeed"], "-out", pem], check=True)
+                    text = subprocess.run([openssl_cli, "pkey", "-in", pem, "-text", "-noout"], check=True,
+                                          capture_output=True, text=True).stdout
+                    priv = text.split("priv:")[1].split("pub:")[0]
+                    pub = text.split("pub:")[1]
+                    got_sk = bytes.fromhex("".join(priv.split()).replace(":", ""))
+                    got_pk = bytes.fromhex("".join(pub.split()).replace(":", ""))
+                    check(got_sk == bytes.fromhex(t["sk"]) and got_pk == bytes.fromhex(t["pk"]),
+                          f"NIST keyGen {g['parameterSet']} tcId {t['tcId']} through the CLI's seeded genpkey")
+    print(f"PASS: {n_kg} NIST keyGen (public_from_private), PEM loading, {n_ver} NIST sigVer cases, {sum(len(g['tests']) for g in v['sigGen'])} sigGen, three sets, negatives"
           + (", both directions with OpenSSL's CLI" if openssl_cli else ""))
 
 

@@ -1,26 +1,35 @@
 /*
  * kunuleco_slhdsa: OpenSSL's SLH-DSA (FIPS 205), bound for the Kunuleco node and installer, and nothing else.
  *
- * Kunuleco 0.3.164 (PLAN_POST_QUANTUM_BREAK add.9 §2, Brad 2026-12-01 13:20): B1's release-key verifier and B7's dormant
- * commitment. NO ALGORITHM IS OURS. Every operation below is OpenSSL's, reached by name through EVP in a library context
- * of our own that loads only OpenSSL's default provider; this file only moves bytes between Python and those calls.
+ * Kunuleco 0.3.164 (PLAN_POST_QUANTUM_BREAK add.9 §2, Brad 2026-12-01 13:20): B1's release-key verifier and release signing,
+ * and B7's dormant commitment. The API is FORMAT_0364_B1_B7_SLHDSA §3's (0.2.0; SERVER 2026-12-02 05:35). NO ALGORITHM IS
+ * OURS. Every operation below is OpenSSL's, reached by name through EVP and OSSL_DECODER in a library context of our own that
+ * loads only OpenSSL's default provider; this file only moves bytes between Python and those calls.
  *
  * Surface (and only this):
  *   SETS                                   the three SHA2 "small" parameter sets; any other name is refused
+ *   Error                                  the one exception this module raises (TypeError aside, for a wrong Python type)
  *   openssl_version() -> str               the linked OpenSSL's own version string
  *   generate(set, sk_out) -> pk            a fresh random key pair; the private key is written INTO sk_out, a writable
  *                                          buffer of exactly 4n bytes the caller owns and clears; the public key returned
- *   sign(set, sk, message, context=b"", deterministic=False) -> signature
+ *   load_private_pem(set, pem, sk_out) -> pk
+ *                                          an unencrypted PKCS#8 PEM private key of that set (the ceremony's `openssl
+ *                                          genpkey` output), decoded by OpenSSL from memory; checked pairwise; written into
+ *                                          sk_out as generate does. An encrypted PEM is refused (no passphrase is asked for)
+ *   public_from_private(set, sk) -> pk     the public key a raw private key holds, after OpenSSL's pairwise check that the
+ *                                          key's PK.root is the one its seeds make
+ *   sign(set, sk, message, context=b"", *, deterministic=False) -> signature
  *                                          FIPS 205 external, pure: hedged by default (OpenSSL draws opt_rand), or the
- *                                          deterministic variant (opt_rand = PK.seed) for known-answer tests
+ *                                          deterministic variant (opt_rand = PK.seed), keyword-only, for known-answer tests
  *   verify(set, pk, message, signature, context=b"") -> bool
  *                                          False for ANY malformed input (wrong lengths, context over 255 bytes, a bad
  *                                          signature); it raises only for a wrong Python type or an unknown set
  *
- * Secrets: the private key reaches OpenSSL through OSSL_PARAM straight from the caller's buffer and is never copied into a
- * Python object here; the EVP_PKEY that holds OpenSSL's copy is freed (OpenSSL cleanses SLH-DSA private keys on free), and
- * the one temporary buffer this file fills (generate's export) is the caller's own. The GIL is released around keygen, sign
- * and verify; the caller's buffers stay pinned by their Py_buffer views for the duration.
+ * Secrets: a private key reaches OpenSSL through OSSL_PARAM or OSSL_DECODER straight from the caller's buffer and is never
+ * copied into a Python object here; the EVP_PKEY that holds OpenSSL's copy is freed (OpenSSL cleanses SLH-DSA private keys on
+ * free, slh_dsa_key.c, REVIEW R1140), and the only buffers this file fills with a private key are the caller's own sk_out,
+ * cleansed on any failure. The GIL is released around every OpenSSL call that does work; the caller's buffers stay pinned by
+ * their Py_buffer views for the duration.
  *
  * Built statically against the lock's OpenSSL (no-shared no-module no-dso no-autoload-config no-engine no-legacy), so no
  * code and no config is loaded from a file, and linked so that only PyInit_kunuleco_slhdsa is exported: the node also holds
@@ -33,6 +42,7 @@
 
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>
+#include <openssl/decoder.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/params.h>
@@ -51,9 +61,11 @@ static const slh_set SETS[] = {
 };
 #define NSETS (sizeof(SETS) / sizeof(SETS[0]))
 #define MAX_CONTEXT 255       /* FIPS 205 §10.2 */
+#define MAX_PEM (64 * 1024)   /* a 256s PKCS#8 PEM is under 300 bytes; anything near this is not one */
 
 static OSSL_LIB_CTX *libctx = NULL;
 static OSSL_PROVIDER *prov = NULL;
+static PyObject *Error = NULL;
 
 static const slh_set *find_set(const char *name)
 {
@@ -63,7 +75,15 @@ static const slh_set *find_set(const char *name)
     return NULL;
 }
 
-/* OpenSSL's last error as a Python exception (the error queue is always emptied). */
+static const slh_set *set_or_error(const char *name)
+{
+    const slh_set *s = find_set(name);
+    if (s == NULL)
+        PyErr_Format(Error, "not a set this binding offers: %s", name);
+    return s;
+}
+
+/* OpenSSL's last error as Error (the error queue is always emptied). */
 static PyObject *ossl_error(const char *what)
 {
     unsigned long e = ERR_get_error();
@@ -73,7 +93,7 @@ static PyObject *ossl_error(const char *what)
     else
         snprintf(buf, sizeof buf, "no OpenSSL error recorded");
     ERR_clear_error();
-    PyErr_Format(PyExc_RuntimeError, "%s: %s", what, buf);
+    PyErr_Format(Error, "%s: %s", what, buf);
     return NULL;
 }
 
@@ -92,49 +112,156 @@ static EVP_PKEY *pkey_from_raw(const slh_set *s, const char *param, const unsign
     return pkey;
 }
 
+/* OpenSSL's pairwise check: the key's public half is the one its private seeds make. */
+static int pairwise_ok(EVP_PKEY *pkey)
+{
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_pkey(libctx, pkey, NULL);
+    int ok = ctx != NULL && EVP_PKEY_pairwise_check(ctx) == 1;
+    EVP_PKEY_CTX_free(ctx);
+    return ok;
+}
+
+/* The key's private half into the caller's sk_out and its public half into pk[2n]; 1 on success. */
+static int export_pair(const slh_set *s, EVP_PKEY *pkey, Py_buffer *sk_out, unsigned char *pk, size_t pk_size)
+{
+    size_t sk_len = 0, pk_len = 0;
+    return EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PRIV_KEY, sk_out->buf, (size_t)sk_out->len, &sk_len) > 0
+           && EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pk, pk_size, &pk_len) > 0
+           && sk_len == 4 * s->n && pk_len == 2 * s->n;
+}
+
 static PyObject *py_openssl_version(PyObject *self, PyObject *noargs)
 {
+    (void)self;
+    (void)noargs;
     return PyUnicode_FromString(OpenSSL_version(OPENSSL_VERSION));
 }
 
 static PyObject *py_generate(PyObject *self, PyObject *args)
 {
+    (void)self;
     const char *name;
     Py_buffer sk_out;
     if (!PyArg_ParseTuple(args, "sw*", &name, &sk_out))
         return NULL;
-    const slh_set *s = find_set(name);
+    const slh_set *s = set_or_error(name);
     PyObject *result = NULL;
     EVP_PKEY_CTX *ctx = NULL;
     EVP_PKEY *pkey = NULL;
     unsigned char pk[64];
-    size_t sk_len = 0, pk_len = 0;
     int ok = 0;
-    if (s == NULL) {
-        PyErr_Format(PyExc_ValueError, "not a set this binding offers: %s", name);
+    if (s == NULL)
         goto done;
-    }
     if ((size_t)sk_out.len != 4 * s->n) {
-        PyErr_Format(PyExc_ValueError, "%s's private key is %zu bytes", s->name, 4 * s->n);
+        PyErr_Format(Error, "%s's private key is %zu bytes", s->name, 4 * s->n);
         goto done;
     }
     Py_BEGIN_ALLOW_THREADS
     ctx = EVP_PKEY_CTX_new_from_name(libctx, s->name, NULL);
     ok = ctx != NULL && EVP_PKEY_keygen_init(ctx) > 0 && EVP_PKEY_generate(ctx, &pkey) > 0
-         && EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PRIV_KEY, sk_out.buf, sk_out.len, &sk_len) > 0
-         && EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pk, sizeof pk, &pk_len) > 0
-         && sk_len == 4 * s->n && pk_len == 2 * s->n;
+         && export_pair(s, pkey, &sk_out, pk, sizeof pk);
     Py_END_ALLOW_THREADS
     if (!ok) {
-        OPENSSL_cleanse(sk_out.buf, sk_out.len);
+        OPENSSL_cleanse(sk_out.buf, (size_t)sk_out.len);
         ossl_error("SLH-DSA key generation failed");
+        goto done;
+    }
+    result = PyBytes_FromStringAndSize((const char *)pk, (Py_ssize_t)(2 * s->n));
+done:
+    EVP_PKEY_free(pkey);
+    EVP_PKEY_CTX_free(ctx);
+    PyBuffer_Release(&sk_out);
+    return result;
+}
+
+/* No passphrase is ever supplied: an encrypted PEM fails to decode, and OpenSSL never prompts on a terminal. */
+static int refuse_passphrase(char *pass, size_t pass_size, size_t *pass_len, const OSSL_PARAM params[], void *arg)
+{
+    (void)pass;
+    (void)pass_size;
+    (void)params;
+    (void)arg;
+    *pass_len = 0;
+    return 0;
+}
+
+static PyObject *py_load_private_pem(PyObject *self, PyObject *args)
+{
+    (void)self;
+    const char *name;
+    Py_buffer pem, sk_out;
+    if (!PyArg_ParseTuple(args, "sy*w*", &name, &pem, &sk_out))
+        return NULL;
+    const slh_set *s = set_or_error(name);
+    PyObject *result = NULL;
+    OSSL_DECODER_CTX *dctx = NULL;
+    EVP_PKEY *pkey = NULL;
+    unsigned char pk[64];
+    int ok = 0;
+    if (s == NULL)
+        goto done;
+    if ((size_t)sk_out.len != 4 * s->n) {
+        PyErr_Format(Error, "%s's private key is %zu bytes", s->name, 4 * s->n);
+        goto done;
+    }
+    if (pem.len <= 0 || (size_t)pem.len > MAX_PEM) {
+        PyErr_SetString(Error, "not a PEM private key of a plausible size");
+        goto done;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    const unsigned char *data = pem.buf;
+    size_t len = (size_t)pem.len;
+    dctx = OSSL_DECODER_CTX_new_for_pkey(&pkey, "PEM", NULL, s->name, EVP_PKEY_KEYPAIR, libctx, NULL);
+    ok = dctx != NULL && OSSL_DECODER_CTX_set_passphrase_cb(dctx, refuse_passphrase, NULL) > 0
+         && OSSL_DECODER_from_data(dctx, &data, &len) > 0 && pkey != NULL && EVP_PKEY_is_a(pkey, s->name)
+         && pairwise_ok(pkey) && export_pair(s, pkey, &sk_out, pk, sizeof pk);
+    Py_END_ALLOW_THREADS
+    if (!ok) {
+        OPENSSL_cleanse(sk_out.buf, (size_t)sk_out.len);
+        ossl_error("not an unencrypted PEM private key of this set that OpenSSL accepts");
+        goto done;
+    }
+    result = PyBytes_FromStringAndSize((const char *)pk, (Py_ssize_t)(2 * s->n));
+done:
+    OSSL_DECODER_CTX_free(dctx);
+    EVP_PKEY_free(pkey);
+    PyBuffer_Release(&pem);
+    PyBuffer_Release(&sk_out);
+    return result;
+}
+
+static PyObject *py_public_from_private(PyObject *self, PyObject *args)
+{
+    (void)self;
+    const char *name;
+    Py_buffer sk;
+    if (!PyArg_ParseTuple(args, "sy*", &name, &sk))
+        return NULL;
+    const slh_set *s = set_or_error(name);
+    PyObject *result = NULL;
+    EVP_PKEY *pkey = NULL;
+    unsigned char pk[64];
+    size_t pk_len = 0;
+    int ok = 0;
+    if (s == NULL)
+        goto done;
+    if ((size_t)sk.len != 4 * s->n) {
+        PyErr_Format(Error, "%s's private key is %zu bytes", s->name, 4 * s->n);
+        goto done;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    pkey = pkey_from_raw(s, OSSL_PKEY_PARAM_PRIV_KEY, sk.buf, (size_t)sk.len);
+    ok = pkey != NULL && pairwise_ok(pkey)
+         && EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pk, sizeof pk, &pk_len) > 0 && pk_len == 2 * s->n;
+    Py_END_ALLOW_THREADS
+    if (!ok) {
+        ossl_error("not a private key of this set whose public half its seeds make");
         goto done;
     }
     result = PyBytes_FromStringAndSize((const char *)pk, (Py_ssize_t)pk_len);
 done:
     EVP_PKEY_free(pkey);
-    EVP_PKEY_CTX_free(ctx);
-    PyBuffer_Release(&sk_out);
+    PyBuffer_Release(&sk);
     return result;
 }
 
@@ -167,28 +294,28 @@ static EVP_PKEY_CTX *message_ctx(const slh_set *s, EVP_PKEY *pkey, int signing, 
 
 static PyObject *py_sign(PyObject *self, PyObject *args, PyObject *kw)
 {
+    (void)self;
     static char *kwlist[] = {"set", "sk", "message", "context", "deterministic", NULL};
     const char *name;
     Py_buffer sk, msg, context = {0};
     int deterministic = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "sy*y*|y*p", kwlist, &name, &sk, &msg, &context, &deterministic))
+    /* `$`: deterministic is keyword-only (REVIEW R1141), so a fifth positional argument is a TypeError. */
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "sy*y*|y*$p", kwlist, &name, &sk, &msg, &context, &deterministic))
         return NULL;
-    const slh_set *s = find_set(name);
+    const slh_set *s = set_or_error(name);
     PyObject *result = NULL;
     EVP_PKEY *pkey = NULL;
     EVP_PKEY_CTX *ctx = NULL;
     size_t sig_len = 0;
     int ok = 0;
-    if (s == NULL) {
-        PyErr_Format(PyExc_ValueError, "not a set this binding offers: %s", name);
+    if (s == NULL)
         goto done;
-    }
     if ((size_t)sk.len != 4 * s->n) {
-        PyErr_Format(PyExc_ValueError, "%s's private key is %zu bytes", s->name, 4 * s->n);
+        PyErr_Format(Error, "%s's private key is %zu bytes", s->name, 4 * s->n);
         goto done;
     }
     if (context.buf != NULL && (size_t)context.len > MAX_CONTEXT) {
-        PyErr_SetString(PyExc_ValueError, "a context string is at most 255 bytes (FIPS 205)");
+        PyErr_SetString(Error, "a context string is at most 255 bytes (FIPS 205)");
         goto done;
     }
     result = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)s->sig_len);
@@ -217,20 +344,19 @@ done:
 
 static PyObject *py_verify(PyObject *self, PyObject *args, PyObject *kw)
 {
+    (void)self;
     static char *kwlist[] = {"set", "pk", "message", "signature", "context", NULL};
     const char *name;
     Py_buffer pk, msg, sig, context = {0};
     if (!PyArg_ParseTupleAndKeywords(args, kw, "sy*y*y*|y*", kwlist, &name, &pk, &msg, &sig, &context))
         return NULL;
-    const slh_set *s = find_set(name);
+    const slh_set *s = set_or_error(name);
     PyObject *result = NULL;
     EVP_PKEY *pkey = NULL;
     EVP_PKEY_CTX *ctx = NULL;
     int ok = 0;
-    if (s == NULL) {
-        PyErr_Format(PyExc_ValueError, "not a set this binding offers: %s", name);
+    if (s == NULL)
         goto done;
-    }
     /* Malformed input is a refusal, never an exception: a verifier's caller must not be able to mistake one for the other. */
     if ((size_t)pk.len == 2 * s->n && (size_t)sig.len == s->sig_len
         && (context.buf == NULL || (size_t)context.len <= MAX_CONTEXT)) {
@@ -256,8 +382,12 @@ done:
 static PyMethodDef methods[] = {
     {"openssl_version", py_openssl_version, METH_NOARGS, "The linked OpenSSL's version string."},
     {"generate", py_generate, METH_VARARGS, "generate(set, sk_out) -> pk: a random key pair, the private key written into sk_out."},
+    {"load_private_pem", py_load_private_pem, METH_VARARGS,
+     "load_private_pem(set, pem, sk_out) -> pk: an unencrypted PKCS#8 PEM of that set, checked pairwise, into sk_out."},
+    {"public_from_private", py_public_from_private, METH_VARARGS,
+     "public_from_private(set, sk) -> pk: the public key, after OpenSSL's pairwise check."},
     {"sign", (PyCFunction)(void (*)(void))py_sign, METH_VARARGS | METH_KEYWORDS,
-     "sign(set, sk, message, context=b'', deterministic=False) -> signature (FIPS 205 external, pure)."},
+     "sign(set, sk, message, context=b'', *, deterministic=False) -> signature (FIPS 205 external, pure)."},
     {"verify", (PyCFunction)(void (*)(void))py_verify, METH_VARARGS | METH_KEYWORDS,
      "verify(set, pk, message, signature, context=b'') -> bool; False for any malformed input."},
     {NULL, NULL, 0, NULL},
@@ -265,10 +395,15 @@ static PyMethodDef methods[] = {
 
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "kunuleco_slhdsa",
                                     "OpenSSL's SLH-DSA (FIPS 205), statically linked; the three SHA2 small sets only.", -1,
-                                    methods};
+                                    methods, NULL, NULL, NULL, NULL};
 
 PyMODINIT_FUNC PyInit_kunuleco_slhdsa(void)
 {
+    if (Error == NULL) {
+        Error = PyErr_NewException("kunuleco_slhdsa.Error", NULL, NULL);
+        if (Error == NULL)
+            return NULL;
+    }
     if (libctx == NULL) {
         libctx = OSSL_LIB_CTX_new();
         prov = libctx ? OSSL_PROVIDER_load(libctx, "default") : NULL;
@@ -286,10 +421,16 @@ PyMODINIT_FUNC PyInit_kunuleco_slhdsa(void)
         Py_DECREF(m);
         return NULL;
     }
-    for (size_t i = 0; i < NSETS; i++)
-        PyTuple_SET_ITEM(sets, (Py_ssize_t)i, PyUnicode_FromString(SETS[i].name));
-    if (PyModule_AddObject(m, "SETS", sets) < 0) {
-        Py_DECREF(sets);
+    for (size_t i = 0; i < NSETS; i++) {
+        PyObject *name = PyUnicode_FromString(SETS[i].name);
+        if (name == NULL) {
+            Py_DECREF(sets);
+            Py_DECREF(m);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(sets, (Py_ssize_t)i, name);
+    }
+    if (PyModule_AddObjectRef(m, "Error", Error) < 0 || PyModule_Add(m, "SETS", sets) < 0) {
         Py_DECREF(m);
         return NULL;
     }
