@@ -42,6 +42,10 @@ on:
         default: false
         type: boolean
 
+# SUP-248 (R1140, 2026-12-02): the build jobs read only; create-release alone takes contents: write.
+permissions:
+  contents: read
+
 jobs:
   # ============================================================
   # Fetch and VERIFY every source once
