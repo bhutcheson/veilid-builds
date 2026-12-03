@@ -229,6 +229,19 @@ jobs:
           }
           EOF
 
+      # REVIEW R1177 add.1: the minimum macOS is CHECKED, not read by hand, so a later runner SDK cannot raise it silently.
+      - name: The dylib's minimum macOS is the matrix's deployment target
+        run: |
+          set -euo pipefail
+          DYLIB="dist/libsodium-${{ matrix.slug }}/libsodium.dylib"
+          otool -l "$DYLIB" | grep -A4 LC_BUILD_VERSION
+          MINOS="$(otool -l "$DYLIB" | awk '/LC_BUILD_VERSION/ {f=1} f && $1 == "minos" {print $2; exit}')"
+          if [ "$MINOS" != "${{ matrix.deployment }}" ]; then
+            echo "::error::minos is '${MINOS}', want ${{ matrix.deployment }}"
+            exit 1
+          fi
+          echo "minos ${MINOS} == deployment ${{ matrix.deployment }}"
+
       - name: PROVE it loads and does crypto
         run: python3 .github/scripts/prove_libsodium.py "dist/libsodium-${{ matrix.slug }}"
 
