@@ -1,6 +1,7 @@
 {
  "_note": "kunuleco_slhdsa (Kunuleco 0.3.164, PLAN_POST_QUANTUM_BREAK add.9 §2). OpenSSL, the build tools and the manylinux image come from ../sqlcipher3/lock.json, the ONE OpenSSL lock every OpenSSL the node ships shares (add.9 §1): a security release bumps that lock and runs both workflows.",
- "wheel_version": "0.3.0+kunuleco.1",
+ "wheel_version": "0.4.0+kunuleco.1",
  "module": "kunuleco_slhdsa",
+ "mldsa": "0.4.0 (FORMAT_0364 add.3): ML-DSA-87 deterministic signing from a seed, mldsa87_public_from_seed and mldsa87_sign_deterministic, and nothing else of ML-DSA (pyca verifies and signs hedged)",
  "sets": ["SLH-DSA-SHA2-128s", "SLH-DSA-SHA2-192s", "SLH-DSA-SHA2-256s"]
 }

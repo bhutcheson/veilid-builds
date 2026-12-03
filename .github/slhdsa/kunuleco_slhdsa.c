@@ -27,6 +27,13 @@
  *   verify(set, pk, message, signature, context=b"") -> bool
  *                                          False for ANY malformed input (wrong lengths, context over 255 bytes, a bad
  *                                          signature); it raises only for a wrong Python type or an unknown set
+ *   mldsa87_public_from_seed(seed) -> pk   0.4.0 (FORMAT add.3, Brad 2026-12-02 20:48 ruling 3): ML-DSA-87's public key
+ *                                          (2,592 bytes) from a FIPS 204 key-generation seed, xi: a 32-byte bytearray the
+ *                                          caller owns and clears (bytes refused), after OpenSSL's pairwise check
+ *   mldsa87_sign_deterministic(seed, message, context) -> signature
+ *                                          FIPS 204 external, pure, DETERMINISTIC (rnd = 0): the 4,627-byte signature of
+ *                                          message under the key the seed makes; context 0 to 255 bytes. There is no hedged
+ *                                          ML-DSA call and no ML-DSA verify here: pyca does both (the ruling)
  *
  * Secrets: a private key reaches OpenSSL through OSSL_PARAM or OSSL_DECODER straight from the caller's buffer and is never
  * copied into a Python object here; the EVP_PKEY that holds OpenSSL's copy is freed (OpenSSL cleanses SLH-DSA private keys on
@@ -424,6 +431,119 @@ done:
     return result;
 }
 
+/* ── ML-DSA-87 (0.4.0): two calls, deterministic only ─────────────────────────────────────────────────────────────────── */
+
+#define MLDSA87 "ML-DSA-87"
+#define MLDSA_SEED_LEN 32     /* FIPS 204 xi */
+#define MLDSA87_PK_LEN 2592   /* FIPS 204 Table 2 */
+#define MLDSA87_SIG_LEN 4627
+
+/* ML-DSA-87's key pair from its seed, checked pairwise, or NULL (the error queue says why). OpenSSL expands the seed itself. */
+static EVP_PKEY *mldsa87_from_seed(const unsigned char *seed)
+{
+    EVP_PKEY *pkey = NULL;
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(libctx, MLDSA87, NULL);
+    OSSL_PARAM params[2];
+    params[0] = OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_ML_DSA_SEED, (void *)seed, MLDSA_SEED_LEN);
+    params[1] = OSSL_PARAM_construct_end();
+    if (ctx == NULL || EVP_PKEY_fromdata_init(ctx) <= 0 || EVP_PKEY_fromdata(ctx, &pkey, EVP_PKEY_KEYPAIR, params) <= 0)
+        pkey = NULL;
+    EVP_PKEY_CTX_free(ctx);
+    if (pkey != NULL && !pairwise_ok(pkey)) {
+        EVP_PKEY_free(pkey);
+        pkey = NULL;
+    }
+    return pkey;
+}
+
+/* The seed must be a WRITABLE buffer of 32 bytes (a bytearray the caller clears): `w*` refuses bytes with a TypeError. */
+static int seed_ok(Py_buffer *seed)
+{
+    if ((size_t)seed->len != MLDSA_SEED_LEN) {
+        PyErr_Format(Error, "an ML-DSA-87 seed is %d bytes", MLDSA_SEED_LEN);
+        return 0;
+    }
+    return 1;
+}
+
+static PyObject *py_mldsa87_public_from_seed(PyObject *self, PyObject *args)
+{
+    (void)self;
+    Py_buffer seed;
+    if (!PyArg_ParseTuple(args, "w*", &seed))
+        return NULL;
+    PyObject *result = NULL;
+    EVP_PKEY *pkey = NULL;
+    unsigned char pk[MLDSA87_PK_LEN];
+    size_t pk_len = 0;
+    int ok = 0;
+    if (!seed_ok(&seed))
+        goto done;
+    Py_BEGIN_ALLOW_THREADS
+    pkey = mldsa87_from_seed(seed.buf);
+    ok = pkey != NULL && EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pk, sizeof pk, &pk_len) > 0
+         && pk_len == MLDSA87_PK_LEN;
+    Py_END_ALLOW_THREADS
+    if (!ok) {
+        ossl_error("no ML-DSA-87 key from this seed");
+        goto done;
+    }
+    result = PyBytes_FromStringAndSize((const char *)pk, (Py_ssize_t)pk_len);
+done:
+    EVP_PKEY_free(pkey);
+    PyBuffer_Release(&seed);
+    return result;
+}
+
+static PyObject *py_mldsa87_sign_deterministic(PyObject *self, PyObject *args)
+{
+    (void)self;
+    Py_buffer seed, msg, context;
+    if (!PyArg_ParseTuple(args, "w*y*y*", &seed, &msg, &context))
+        return NULL;
+    PyObject *result = NULL;
+    EVP_PKEY *pkey = NULL;
+    EVP_PKEY_CTX *ctx = NULL;
+    EVP_SIGNATURE *alg = NULL;
+    size_t sig_len = MLDSA87_SIG_LEN;
+    int ok = 0, det = 1;
+    if (!seed_ok(&seed))
+        goto done;
+    if ((size_t)context.len > MAX_CONTEXT) {
+        PyErr_SetString(Error, "a context string is at most 255 bytes (FIPS 204)");
+        goto done;
+    }
+    result = PyBytes_FromStringAndSize(NULL, MLDSA87_SIG_LEN);
+    if (result == NULL)
+        goto done;
+    Py_BEGIN_ALLOW_THREADS
+    static const unsigned char empty[1] = {0};
+    OSSL_PARAM params[3];
+    params[0] = OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
+                                                  context.len ? context.buf : (void *)empty, (size_t)context.len);
+    params[1] = OSSL_PARAM_construct_int(OSSL_SIGNATURE_PARAM_DETERMINISTIC, &det);
+    params[2] = OSSL_PARAM_construct_end();
+    pkey = mldsa87_from_seed(seed.buf);
+    alg = pkey ? EVP_SIGNATURE_fetch(libctx, MLDSA87, NULL) : NULL;
+    ctx = alg ? EVP_PKEY_CTX_new_from_pkey(libctx, pkey, NULL) : NULL;
+    ok = ctx != NULL && EVP_PKEY_sign_message_init(ctx, alg, params) > 0
+         && EVP_PKEY_sign(ctx, (unsigned char *)PyBytes_AS_STRING(result), &sig_len, msg.buf, (size_t)msg.len) > 0
+         && sig_len == MLDSA87_SIG_LEN;
+    Py_END_ALLOW_THREADS
+    if (!ok) {
+        Py_CLEAR(result);
+        ossl_error("ML-DSA-87 signing failed");
+    }
+done:
+    EVP_PKEY_CTX_free(ctx);
+    EVP_SIGNATURE_free(alg);
+    EVP_PKEY_free(pkey);
+    PyBuffer_Release(&seed);
+    PyBuffer_Release(&msg);
+    PyBuffer_Release(&context);
+    return result;
+}
+
 static PyMethodDef methods[] = {
     {"openssl_version", py_openssl_version, METH_NOARGS, "The linked OpenSSL's version string."},
     {"generate", py_generate, METH_VARARGS, "generate(set, sk_out) -> pk: a random key pair, the private key written into sk_out."},
@@ -436,11 +556,16 @@ static PyMethodDef methods[] = {
      "sign(set, sk, message, context=b'', *, deterministic=False) -> signature (FIPS 205 external, pure)."},
     {"verify", (PyCFunction)(void (*)(void))py_verify, METH_VARARGS | METH_KEYWORDS,
      "verify(set, pk, message, signature, context=b'') -> bool; False for any malformed input."},
+    {"mldsa87_public_from_seed", py_mldsa87_public_from_seed, METH_VARARGS,
+     "mldsa87_public_from_seed(seed) -> pk: ML-DSA-87's public key from a 32-byte bytearray seed, checked pairwise."},
+    {"mldsa87_sign_deterministic", py_mldsa87_sign_deterministic, METH_VARARGS,
+     "mldsa87_sign_deterministic(seed, message, context) -> signature: FIPS 204 external, pure, rnd = 0."},
     {NULL, NULL, 0, NULL},
 };
 
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "kunuleco_slhdsa",
-                                    "OpenSSL's SLH-DSA (FIPS 205), statically linked; the three SHA2 small sets only.", -1,
+                                    "OpenSSL's SLH-DSA (FIPS 205), the three SHA2 small sets only, and ML-DSA-87's deterministic signing (FIPS 204); "
+                                    "statically linked.", -1,
                                     methods, NULL, NULL, NULL, NULL};
 
 PyMODINIT_FUNC PyInit_kunuleco_slhdsa(void)

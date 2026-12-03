@@ -25,6 +25,14 @@ What it asserts, in order:
    to the CLI's public key; and every ACVP keyGen seed, replayed through `genpkey -pkeyopt hexseed:`, gives NIST's sk and pk (the
    wheel has no seeded key generation, SERVER 2026-12-02 05:35, so FIPS 205 keyGen is checked on the same OpenSSL here).
 
+8. ML-DSA-87 (0.4.0; FORMAT_0364 add.3, SERVER 2026-12-02 23:06 (a)-(e)): (a) every NIST keyGen seed gives NIST's public key;
+   (d) the same seed, message and context sign to the same bytes, and one byte changed in the context or the message changes
+   them (so determinism cannot pass on a constant); a bytes seed is a TypeError, a seed that is not 32 bytes and a context over
+   255 bytes are refused. With a CLI (whose version must be the lock's): (b) the CLI signs every case of NIST's deterministic
+   external/pure sigGen group, from NIST's expanded sk (a priv-only PKCS#8), byte-equal to NIST's signature, which anchors
+   OpenSSL's deterministic ML-DSA-87 to NIST; (c) for every keyGen seed the wheel's signature equals the CLI's under a key
+   `genpkey -pkeyopt hexseed:` makes from that seed. NIST's sigGen gives no seed, so (b) and (c) together carry it to the wheel.
+
 Step 6 is what makes the rest mean something: a verifier that accepts everything passes steps 4 and 5's positive halves.
 
 Exit 0 = PASS. Any failure raises and the job fails.
@@ -235,8 +243,78 @@ def main(sqlcipher_lock, slh_lock, vectors, openssl_cli=None):
                     got_pk = bytes.fromhex("".join(pub.split()).replace(":", ""))
                     check(got_sk == bytes.fromhex(t["sk"]) and got_pk == bytes.fromhex(t["pk"]),
                           f"NIST keyGen {g['parameterSet']} tcId {t['tcId']} through the CLI's seeded genpkey")
-    print(f"PASS: {n_kg} NIST keyGen (public_from_private), PEM loading, {n_ver} NIST sigVer cases, {sum(len(g['tests']) for g in v['sigGen'])} sigGen, three sets, negatives"
+    n_ml = prove_mldsa87(m, v["mldsa87"], openssl_cli, ossl["version"])
+    print(f"PASS: {n_ml}; {n_kg} NIST keyGen (public_from_private), PEM loading, {n_ver} NIST sigVer cases, {sum(len(g['tests']) for g in v['sigGen'])} sigGen, three sets, negatives"
           + (", both directions with OpenSSL's CLI" if openssl_cli else ""))
+
+
+def _der(tag, body):
+    n = len(body)
+    head = bytes([n]) if n < 0x80 else bytes([0x80 | ((n.bit_length() + 7) // 8)]) + n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag]) + head + body
+
+
+#: id-ml-dsa-87, 2.16.840.1.101.3.4.3.19 (RFC 9881), as a DER OID.
+ML_DSA_87_OID = bytes.fromhex("0609608648016503040313")
+
+
+def _priv_only_pkcs8(sk):
+    """PKCS#8 holding ML-DSA-87's EXPANDED private key only (the `priv-only` form OpenSSL 3.5 reads): an encoding, no crypto."""
+    return _der(0x30, _der(0x02, b"\x00") + _der(0x30, ML_DSA_87_OID) + _der(0x04, _der(0x04, sk)))
+
+
+def prove_mldsa87(m, v, openssl_cli, version):
+    n = 0
+    for t in v["keyGen"]:                                                             # (a)
+        seed = bytearray(bytes.fromhex(t["seed"]))
+        check(m.mldsa87_public_from_seed(seed) == bytes.fromhex(t["pk"]), f"NIST ML-DSA-87 keyGen tcId {t['tcId']}: the seed's public key")
+        n += 1
+    seed = bytearray(bytes.fromhex(v["keyGen"][0]["seed"]))                           # (d)
+    msg, ctx = b"a key event", b"kunuleco/keri/pq-rotation/v1"
+    one = m.mldsa87_sign_deterministic(seed, msg, ctx)
+    check(len(one) == 4627 and one == m.mldsa87_sign_deterministic(seed, msg, ctx), "ML-DSA-87: the same seed, message and context sign to the same 4,627 bytes")
+    check(one != m.mldsa87_sign_deterministic(seed, msg, ctx[:-1] + bytes([ctx[-1] ^ 1])), "ML-DSA-87: one context byte changed changes the signature")
+    check(one != m.mldsa87_sign_deterministic(seed, msg[:-1] + bytes([msg[-1] ^ 1]), ctx), "ML-DSA-87: one message byte changed changes the signature")
+    check(m.mldsa87_sign_deterministic(seed, msg, b"") != one, "ML-DSA-87: the empty context is a context of its own")
+    for what, call, exc in (("a bytes seed (public key)", lambda: m.mldsa87_public_from_seed(bytes(32)), TypeError),
+                            ("a bytes seed (sign)", lambda: m.mldsa87_sign_deterministic(bytes(32), b"m", b""), TypeError),
+                            ("a 31-byte seed", lambda: m.mldsa87_public_from_seed(bytearray(31)), m.Error),
+                            ("a 33-byte seed", lambda: m.mldsa87_sign_deterministic(bytearray(33), b"m", b""), m.Error),
+                            ("a context over 255 bytes", lambda: m.mldsa87_sign_deterministic(bytearray(32), b"m", bytes(256)), m.Error)):
+        try:
+            call()
+        except exc:
+            check(True, f"ML-DSA-87: {what} is refused ({exc.__name__})")
+            continue
+        raise SystemExit(f"FAIL: ML-DSA-87: {what} was taken")
+    if not openssl_cli:
+        return f"{n} NIST ML-DSA-87 keyGen, determinism, refusals (no CLI here: (b) and (c) run on the Linux job)"
+    got = subprocess.run([openssl_cli, "version"], check=True, capture_output=True, text=True).stdout
+    check(got.startswith(f"OpenSSL {version} "), f"the CLI is the lock's OpenSSL: {got.strip()}")
+    with tempfile.TemporaryDirectory() as tmp:
+        def p(x):
+            return os.path.join(tmp, x)
+        for t in v["sigGen"]["tests"]:                                                 # (b)
+            open(p("k.der"), "wb").write(_priv_only_pkcs8(bytes.fromhex(t["sk"])))
+            open(p("m"), "wb").write(bytes.fromhex(t["message"]))
+            subprocess.run([openssl_cli, "pkeyutl", "-sign", "-inkey", p("k.der"), "-keyform", "DER", "-rawin", "-in", p("m"),
+                            "-out", p("s"), "-pkeyopt", "deterministic:1", "-pkeyopt", "hexcontext-string:" + t["context"]],
+                           check=True)
+            check(open(p("s"), "rb").read() == bytes.fromhex(t["signature"]),
+                  f"NIST ML-DSA-87 sigGen tcId {t['tcId']}: the CLI's deterministic signature from NIST's sk is NIST's")
+        open(p("m"), "wb").write(msg)
+        for t in v["keyGen"]:                                                          # (c)
+            seed = bytearray(bytes.fromhex(t["seed"]))
+            subprocess.run([openssl_cli, "genpkey", "-algorithm", "ML-DSA-87", "-pkeyopt", "hexseed:" + t["seed"], "-out", p("k.pem")],
+                           check=True)
+            subprocess.run([openssl_cli, "pkeyutl", "-sign", "-inkey", p("k.pem"), "-rawin", "-in", p("m"), "-out", p("s"),
+                            "-pkeyopt", "deterministic:1", "-pkeyopt", "hexcontext-string:" + ctx.hex()], check=True)
+            check(m.mldsa87_sign_deterministic(seed, msg, ctx) == open(p("s"), "rb").read(),
+                  f"ML-DSA-87 keyGen tcId {t['tcId']}'s seed: the wheel's deterministic signature is the CLI's")
+            for i in range(len(seed)):
+                seed[i] = 0
+    return (f"{n} NIST ML-DSA-87 keyGen, {len(v['sigGen']['tests'])} NIST sigGen through the CLI, {len(v['keyGen'])} wheel == CLI, "
+            "determinism, refusals")
 
 
 if __name__ == "__main__":
