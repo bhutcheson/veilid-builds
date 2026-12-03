@@ -64,7 +64,7 @@ jobs:
           python-version: '3.12'
 
       - name: PyNaCl for the minisign check (pinned by hash, the client's pins)
-        run: python -m pip install --quiet --require-hashes --only-binary=:all: -r .github/xwing/verify-requirements.txt
+        run: 'python -m pip install --quiet --require-hashes --only-binary=:all: -r .github/xwing/verify-requirements.txt'
 
       - name: libsodium -- sha256 AND minisign signature, no fallback
         run: |
