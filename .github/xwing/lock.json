@@ -1,0 +1,12 @@
+{
+ "_note": "kunuleco_xwing (Kunuleco 0.3.164, PLAN_RELEASES_0363_0364 add 20:4x item 4, Brad 2026-12-02 20:48): libsodium 1.0.22's X-Wing KEM in the node, shared by B6 and K6. The libsodium release is the one the client's kunuleco_sodium pins (native/kunuleco_sodium/build.sh on client/0362-pq-client-link): the same tarball, sha256 and minisign key. A libsodium security release bumps this lock AND the client's build.sh together.",
+ "wheel_version": "0.1.0+kunuleco.1",
+ "module": "kunuleco_xwing",
+ "libsodium": {
+  "version": "1.0.22",
+  "tarball": "libsodium-1.0.22.tar.gz",
+  "url": "https://download.libsodium.org/libsodium/releases/libsodium-1.0.22.tar.gz",
+  "sha256": "adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349",
+  "minisign_key": "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+ }
+}

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- kunuleco_xwing: libsodium's StaticRelease build, but with the /MD runtime a CPython extension links (the client's
+     Godot build keeps /MT). Passed as /p:ForceImportBeforeCppTargets, so it is imported after libsodium.vcxproj's own
+     ItemDefinitionGroups and wins. The workflow checks the result: no /DEFAULTLIB:LIBCMT directive in libsodium.lib. -->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>
