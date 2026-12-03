@@ -151,12 +151,20 @@ jobs:
         include:
           # ⚠️ macos-13 is RETIRED: a job targeting it queues for exactly 24h
           # and auto-cancels, which reads as "still running" all day.
+          # ⚠️ macos-14 is RETIRED too: GitHub refuses the label at once ("The configuration 'macos-14-arm64-us-default' is
+          # not supported", run 47077896120). ARM64 builds on macos-15 with its deployment target held at 14.0, the
+          # minimum libsodium-1.0.20-kunuleco.1's arm64 dylib declares (LC_BUILD_VERSION minos 14.0); x64 is held at the
+          # 15.0 its released dylib declares. Before this, neither was set and the runner's SDK chose.
           - os: macos-15-intel
             label: macOS x64
             slug: macos-x64
-          - os: macos-14
+            deployment: '15.0'
+          - os: macos-15
             label: macOS ARM64
             slug: macos-arm64
+            deployment: '14.0'
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
