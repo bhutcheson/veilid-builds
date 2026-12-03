@@ -1,0 +1,5 @@
+# build-cameraserver.yml: scons, the extension's build tool, pinned by version AND sha256 (SUP-250, SERVER 2026-12-03 02:10),
+# installed with --require-hashes --only-binary=:all:. A pure-Python wheel (py3-none-any), one hash for every runner. The pin is
+# the client's own (native/kunuleco_sodium/ci-requirements.txt), read from pypi.org 2026-11-22 and again 2026-12-03.
+scons==4.11.1 \
+    --hash=sha256:454cef364348053422696e3d2ecb4fa593c96a624f955842eaaea64f95c8d11d

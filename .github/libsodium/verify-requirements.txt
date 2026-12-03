@@ -1,0 +1,19 @@
+# build-libsodium.yml: the one Python tool it runs to TRUST its input, .github/scripts/verify_minisign.py (libsodium's minisign
+# signature), needs PyNaCl. Pinned by version AND sha256 (SUP-250, SERVER 2026-12-03 02:10), installed with --require-hashes
+# --only-binary=:all: on CPython 3.12 (setup-python, pinned by sha) on all four runners: Linux x86_64, macOS x86_64, macOS arm64,
+# Windows amd64. PyNaCl's macOS wheel is universal2 (abi3) and serves both Macs; cffi has one wheel per platform. The hashes are
+# PyPI's, read from pypi.org/pypi/<name>/<version>/json on 2026-12-03; PyNaCl's and Linux/Windows/macOS-arm64 cffi's are the
+# client's own pins (native/kunuleco_sodium/ci-requirements.txt) and build-xwing.yml's, macOS x86_64 cffi's is added here.
+pynacl==1.6.2 \
+    --hash=sha256:c949ea47e4206af7c8f604b8278093b674f7c79ed0d4719cc836902bf4517465 \
+    --hash=sha256:22de65bb9010a725b0dac248f353bb072969c94fa8d6b1f34b87d7953cf7bbe4 \
+    --hash=sha256:8a66d6fb6ae7661c58995f9c6435bda2b1e68b54b598a6a10247bfcdadac996c \
+    --hash=sha256:c8a231e36ec2cab018c4ad4358c386e36eede0319a0c41fed24f840b1dac59f6 \
+    --hash=sha256:62985f233210dee6548c223301b6c25440852e13d59a8b81490203c3227c5ba0
+cffi==2.1.1 \
+    --hash=sha256:f81b3b8f3d4e343550fa4baa0e479bba9f2d29ce9c2e9b51d1ce1718d7442fcf \
+    --hash=sha256:c8c69575568085ba0b1b10c0249d779a214aea6f6522e949a0fc9fb0fcb449d0 \
+    --hash=sha256:c1453022f490d2459a11819d83ad1d586e9ff65a12ac3e705ffebd46d3685dcf \
+    --hash=sha256:f53e442b08449d42821fa4a4fba000095af9f62742a500f978a9f557ec44339a
+pycparser==3.12 \
+    --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e

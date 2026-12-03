@@ -1,0 +1,28 @@
+# .github/workflows/lint-pip-hashes.yml
+#
+# SUP-250 (SERVER 2026-12-03 02:10): every `pip install` in this repo's workflows and scripts carries a hash
+# (--require-hashes with -r <file>) or installs only a local artifact (--no-index). .github/scripts/lint_pip_hashes.py says
+# which line breaks it. Runs on every push and pull request that touches .github/, and by hand; stdlib only, nothing installed.
+
+name: Lint pip installs (every one hashed)
+
+on:
+  push:
+    paths: ['.github/**']
+  pull_request:
+    paths: ['.github/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Every pip install carries a hash
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: python3 -I .github/scripts/lint_pip_hashes.py --self-test
+      - run: python3 -I .github/scripts/lint_pip_hashes.py
