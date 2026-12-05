@@ -42,6 +42,19 @@ on:
         required: false
         default: false
         type: boolean
+      # Kunuleco 0.3.164 (SERVER 2026-12-04 23:2x): the directory host runs CPython 3.13, so one release carries a cp313 Linux
+      # wheel, built by these same steps. The defaults build exactly what this workflow built before the two inputs existed.
+      linux_python:
+        description: 'The manylinux image Python the Linux wheel is built for'
+        required: false
+        default: 'cp314-cp314'
+        type: choice
+        options: ['cp314-cp314', 'cp313-cp313']
+      linux_only:
+        description: 'Build and release the Linux wheel only (no macOS or Windows job runs)'
+        required: false
+        default: false
+        type: boolean
 
 # R1140 (REVIEW 2026-12-02): the build jobs read only; create-release alone takes contents: write.
 permissions:
@@ -96,7 +109,7 @@ jobs:
     runs-on: ubuntu-latest
     container: ${{ needs.sources.outputs.manylinux_image }}
     env:
-      PY: /opt/python/cp314-cp314/bin/python
+      PY: /opt/python/${{ inputs.linux_python || 'cp314-cp314' }}/bin/python
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -163,6 +176,7 @@ jobs:
   build-macos:
     name: Build ${{ matrix.label }}
     needs: sources
+    if: ${{ !inputs.linux_only }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -246,6 +260,7 @@ jobs:
   build-windows-x64:
     name: Build Windows x64
     needs: sources
+    if: ${{ !inputs.linux_only }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -327,6 +342,10 @@ jobs:
   create-release:
     name: Create Release
     needs: [sources, build-linux-x64, build-macos, build-windows-x64]
+    # With linux_only the macOS and Windows jobs are SKIPPED, which would skip this job too; it then needs the Linux job alone.
+    if: >-
+      ${{ !cancelled() && needs.build-linux-x64.result == 'success' && (inputs.linux_only ||
+          (needs.build-macos.result == 'success' && needs.build-windows-x64.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -339,6 +358,8 @@ jobs:
           merge-multiple: true
 
       - name: Hash, and record what went in
+        env:
+          WHEELS: ${{ inputs.linux_only && '1' || '4' }}
         run: |
           set -euo pipefail
           mkdir -p release
@@ -346,7 +367,7 @@ jobs:
           cp .github/sqlcipher3/lock.json release/BUILD_LOCK_OPENSSL.json
           cp .github/slhdsa/lock.json release/BUILD_LOCK.json
           cd release
-          ls -1 *.whl | wc -l | grep -qx 4 || { echo "expected 4 wheels"; ls; exit 1; }
+          ls -1 *.whl | wc -l | grep -qx "$WHEELS" || { echo "expected $WHEELS wheels"; ls; exit 1; }
           # These are the hashes the node's installer manifest pins. Do NOT hand-copy them.
           sha256sum * | tee SHA256SUMS.txt
 
