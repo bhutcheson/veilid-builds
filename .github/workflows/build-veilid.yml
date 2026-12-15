@@ -40,8 +40,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # CRITICAL: Veilid 0.5.2 requires Rust 1.88.0 minimum
-  RUST_VERSION: '1.89.0'
+  # CRITICAL: the toolchain must meet Veilid's MSRV (workspace Cargo.toml `rust-version`): 0.5.7/0.5.8 1.89.0, 0.6.0 1.95.0
+  RUST_VERSION: '1.95.0'
   VEILID_GITLAB_URL: 'https://gitlab.com/veilid/veilid.git'
   # Cap'n Proto version required
   CAPNP_VERSION: '1.1.0'
