@@ -328,8 +328,13 @@ jobs:
   # ============================================================
   build-macos-arm64:
     name: Build macOS ARM64 (Experimental)
-    runs-on: macos-14
-    
+    # macos-14 is RETIRED: GitHub refuses the label at once ("The configuration 'macos-14-arm64-us-default' is not supported",
+    # run 49458179206; the same as build-libsodium.yml's, ee1d702). macos-15 with the deployment target held at 14.0, the minimum
+    # the macos-14-built 0.5.x binaries declared.
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+
     steps:
       - name: Clone Veilid from GitLab
         run: |
