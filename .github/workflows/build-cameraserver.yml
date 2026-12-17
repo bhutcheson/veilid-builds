@@ -103,7 +103,11 @@ jobs:
       # the one that ships, and a product ships the release one. Said here
       # because it is the single place this build differs from theirs.
       - name: Build
-        run: scons api_version=${{ inputs.api_version }} arch=x86_64 target=template_release
+        # The input reaches the shell through the environment, never as expression text (REVIEW R1821, SERVER 01:50).
+        # This job's default shell is PowerShell on windows-2022, so the variable is $env:API_VERSION here.
+        env:
+          API_VERSION: ${{ inputs.api_version }}
+        run: scons "api_version=$env:API_VERSION" arch=x86_64 target=template_release
 
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -165,7 +169,10 @@ jobs:
         run: 'python -m pip install --quiet --require-hashes --only-binary=:all: -r _veilid_builds/.github/cameraserver/build-requirements.txt'
 
       - name: Build
-        run: scons api_version=${{ inputs.api_version }} arch=x86_64 target=template_release backend=dummy
+        # The input reaches the shell through the environment, never as expression text (REVIEW R1821, SERVER 01:50).
+        env:
+          API_VERSION: ${{ inputs.api_version }}
+        run: scons "api_version=$API_VERSION" arch=x86_64 target=template_release backend=dummy
 
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
