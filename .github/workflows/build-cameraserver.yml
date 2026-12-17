@@ -244,7 +244,8 @@ jobs:
           V='${{ inputs.godot_version }}'
           curl -sL -o godot.zip \
             "https://github.com/godotengine/godot/releases/download/${V}/Godot_v${V}_${{ matrix.godot_asset }}.zip"
-          unzip -q godot.zip
+          # windows-2022's Git Bash lost unzip by 2026-12-17 (run 50066980596: "unzip: command not found"); 7-Zip is on the image.
+          unzip -q godot.zip || 7z x -y godot.zip > /dev/null
           BIN=$(find . -maxdepth 2 -name 'Godot_v*' -type f | head -1)
           chmod +x "$BIN"
           "$BIN" --headless --path proj --import || echo "first import exited non-zero (reported, not enforced)"
