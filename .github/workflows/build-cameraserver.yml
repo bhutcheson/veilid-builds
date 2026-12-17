@@ -42,6 +42,11 @@ on:
         required: false
         default: 'master'
         type: string
+      api_version:
+        description: 'godot-cpp api_version to build against (4.4 for every ref built before SUP-312; 4.8 for its cure)'
+        required: false
+        default: '4.4'
+        type: string
       godot_version:
         description: 'Godot version to prove the load against'
         required: false
@@ -97,7 +102,7 @@ jobs:
       # the one that ships, and a product ships the release one. Said here
       # because it is the single place this build differs from theirs.
       - name: Build
-        run: scons api_version=4.4 arch=x86_64 target=template_release
+        run: scons api_version=${{ inputs.api_version }} arch=x86_64 target=template_release
 
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -159,7 +164,7 @@ jobs:
         run: 'python -m pip install --quiet --require-hashes --only-binary=:all: -r _veilid_builds/.github/cameraserver/build-requirements.txt'
 
       - name: Build
-        run: scons api_version=4.4 arch=x86_64 target=template_release backend=dummy
+        run: scons api_version=${{ inputs.api_version }} arch=x86_64 target=template_release backend=dummy
 
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
