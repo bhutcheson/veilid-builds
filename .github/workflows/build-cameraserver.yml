@@ -46,7 +46,8 @@ on:
         description: 'godot-cpp api_version to build against (4.4 for every ref built before SUP-312; 4.8 for its cure)'
         required: false
         default: '4.4'
-        type: string
+        type: choice
+        options: ['4.4', '4.8']
       godot_version:
         description: 'Godot version to prove the load against'
         required: false
